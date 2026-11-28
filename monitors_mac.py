@@ -10,6 +10,7 @@ import ctypes.util
 import logging
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -258,65 +259,113 @@ class NSRect(ctypes.Structure):
 _objc = None
 _objc_failed = False
 
+# 预编译的定长 objc_msgSend 指针：每种调用签名一个独立函数对象。
+#
+# 为什么不能直接用 `objc.objc_msgSend` 并就地改 restype/argtypes：
+# ctypes 的 CDLL.__getattr__ 会把取到的函数对象**缓存到 CDLL 实例上**，
+# 于是 `objc_msgSend` 是跨线程共享的同一份可变状态。主线程的
+# `_poll_display` 定时器（1.5s 一次）和热键 worker 线程都会走到
+# `_ns_screen_frames()`，两边交错改写同一份 restype/argtypes，就会
+# 互相把对方的签名踩坏——ctypes 按错误签名调用 objc_msgSend，
+# 目标指针/返回值被当成另一种类型解释，直接段错误
+# （真机 2026-11-28 三次崩溃均为 EXC_BAD_ACCESS + objc_msgSend 野指针）。
+#
+# 改成"一种签名一个 CFUNCTYPE"后，每个函数对象的签名在创建时就固定，
+# 调用期间不再被改写，天然线程安全。
+_objc_senders = None
+# 串行化对 AppKit(NSScreen) 的访问：NSScreen 不是线程安全的，
+# 且同一时刻只允许一个线程在 objc 调用序列中间。
+_objc_lock = threading.Lock()
+# 初始化用的一次性锁：_load_objc 可能被多个线程同时首次调用，
+# 必须保证「CDLL + 全部预编译函数指针」整体可见，不出现半初始化状态。
+_objc_init_lock = threading.Lock()
+
 
 def _load_objc():
     """加载 AppKit + libobjc，用于调用 NSScreen。"""
-    global _objc, _objc_failed
+    global _objc, _objc_failed, _objc_senders
     if _objc is not None or _objc_failed:
         return _objc
-    try:
-        ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
-        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        _objc = objc
-    except Exception as e:  # noqa: BLE001
-        logger.warning("加载 AppKit/objc 失败，工作区退化为扣除菜单栏: %s", e)
-        _objc_failed = True
+    with _objc_init_lock:
+        if _objc is not None or _objc_failed:
+            return _objc
+        try:
+            ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.objc_getClass.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            # CFUNCTYPE 按「名字, 库」取地址，比 objc.objc_msgSend 更安全：
+            # 它返回的是一个全新的函数对象，不受 CDLL 属性缓存影响。
+            addr = ("objc_msgSend", objc)
+            senders = {
+                # (obj, sel) -> 指针
+                "ptr": ctypes.CFUNCTYPE(
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr),
+                # (obj, sel) -> 无符号整数（count）
+                "uint": ctypes.CFUNCTYPE(
+                    ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p)(addr),
+                # (obj, sel, index) -> 指针（objectAtIndex:）
+                "at": ctypes.CFUNCTYPE(
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_uint64)(addr),
+                # (obj, sel) -> NSRect（frame / visibleFrame）
+                "rect": ctypes.CFUNCTYPE(
+                    NSRect, ctypes.c_void_p, ctypes.c_void_p)(addr),
+            }
+            # 全部准备就绪后才发布，避免其它线程看到半初始化的状态。
+            _objc = objc
+            _objc_senders = senders
+        except Exception as e:  # noqa: BLE001
+            logger.warning("加载 AppKit/objc 失败，工作区退化为扣除菜单栏: %s", e)
+            _objc_failed = True
     return _objc
 
 
 def _ns_screen_frames():
     """返回 [(完整区域, 可见区域), ...]，Cocoa 坐标（原点主屏左下、y 向上）。"""
     objc = _load_objc()
-    if not objc:
+    if not objc or not _objc_senders:
         return []
     try:
-        cls = objc.objc_getClass(b"NSScreen")
-        if not cls:
-            return []
-
-        objc.objc_msgSend.restype = ctypes.c_void_p
-        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        arr = objc.objc_msgSend(cls, objc.sel_registerName(b"screens"))
-        if not arr:
-            return []
-
-        objc.objc_msgSend.restype = ctypes.c_uint64
-        count = objc.objc_msgSend(arr, objc.sel_registerName(b"count"))
-
-        sel_at = objc.sel_registerName(b"objectAtIndex:")
-        sel_frame = objc.sel_registerName(b"frame")
-        sel_visible = objc.sel_registerName(b"visibleFrame")
-
-        out = []
-        for i in range(count):
-            objc.objc_msgSend.restype = ctypes.c_void_p
-            objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
-            scr = objc.objc_msgSend(arr, sel_at, i)
-            if not scr:
-                continue
-            objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            objc.objc_msgSend.restype = NSRect
-            f = objc.objc_msgSend(scr, sel_frame)
-            v = objc.objc_msgSend(scr, sel_visible)
-            out.append(((f.x, f.y, f.w, f.h), (v.x, v.y, v.w, v.h)))
-        return out
+        with _objc_lock:
+            return _ns_screen_frames_locked(objc)
     except Exception as e:  # noqa: BLE001
         logger.warning("读取 NSScreen 失败: %s", e)
         return []
+
+
+def _ns_screen_frames_locked(objc):
+    """真正取 NSScreen 的实现，调用方必须已持有 _objc_lock。"""
+    cls = objc.objc_getClass(b"NSScreen")
+    if not cls:
+        return []
+
+    send = _objc_senders
+    arr = send["ptr"](cls, objc.sel_registerName(b"screens"))
+    if not arr:
+        return []
+
+    count = send["uint"](arr, objc.sel_registerName(b"count"))
+    # count 是从 ObjC 侧读回的原生值，理论上等于屏幕数；
+    # 万一读回异常值，range() 会构造一个巨大的列表把进程拖死，
+    # 这里按「最多 16 块屏」截断（真实环境远小于此）。
+    count = min(int(count), 16)
+
+    sel_at = objc.sel_registerName(b"objectAtIndex:")
+    sel_frame = objc.sel_registerName(b"frame")
+    sel_visible = objc.sel_registerName(b"visibleFrame")
+
+    out = []
+    for i in range(count):
+        scr = send["at"](arr, sel_at, i)
+        if not scr:
+            continue
+        f = send["rect"](scr, sel_frame)
+        v = send["rect"](scr, sel_visible)
+        out.append(((f.x, f.y, f.w, f.h), (v.x, v.y, v.w, v.h)))
+    return out
 
 
 def stage_manager_enabled():

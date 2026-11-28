@@ -1,4 +1,4 @@
-# 交接 — multimon-manager（2026-11-28：UI 毛玻璃 + 「无法打开程序」根治）
+# 交接 — multimon-manager（2026-11-28：UI 毛玻璃 + 「无法打开程序」根治 + objc 崩溃根治）
 
 > 本文件是**当前**交接入口，读完即可接管。
 > 代码根：`/Users/a1-6/AI Shared/repo/multimon-manager/`
@@ -13,7 +13,7 @@
 |---|---|
 | 当前 HEAD | `78e50f8`（`master` 与 `origin/master` 同步，工作区干净） |
 | 版本 | 0.3.2 |
-| 测试基线 | `python@3.14` 全套 **687 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
+| 测试基线 | `python@3.14` 全套 **698 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
 | 运行形态 | `dist/多屏管理器.app` —— launcher 选一个真能 `import tkinter` 的 python 跑 `main.py` |
 | 最近三条修复 | ① 关窗不再弹模态框（否则事件循环假死）② 二次启动唤醒已有实例 ③ 僵死实例自动接管 |
 | 最近一条功能 | macOS 原生毛玻璃（`mac_glass.py`）+ 紧凑控件样式 |
@@ -450,6 +450,83 @@ Qoder CN `(960,-1049,960,660)`、Tuanjie `(0,-389,1920,389)`——**0 实质重�
 
 **注意**：`~/Library/Saved Application State/` 本身可能不存在，属正常；
 `defaults domains` 里查不到 `org.python.python` 不代表没生效，那是 cfprefsd 缓存的域名列表。
+
+## 2.11 objc_msgSend 野指针段错误根治（2026-11-28 追加）
+
+### 现象
+
+真机连续三次 `EXC_BAD_ACCESS`（SIGSEGV），崩溃报告在
+`~/Library/Logs/DiagnosticReports/Retired/Python-2026-11-28-*.ips`
+（16:04 / 19:21 / 19:58 / 20:27 四次），栈**完全一致**：
+
+```
+libobjcMsgSend.dylib objc_msgSend 56
+libffi.dylib ffi_call_SYSV 80
+_ctypes.cpython-314-darwin.so _ctypes_callproc 756
+... Python 帧 ...
+_tkinter.cpython-314-darwin.so PythonCmd
+libtcl9.1.dylib TclNRRunCallbacks / AfterProc / TimerHandlerEventProc
+```
+
+即：**Tcl 定时器回调 → ctypes → objc_msgSend 打到野指针**
+（地址 0x0 / 0x7500000000 / 0x7700000000）。
+
+### 根因：共享的 ctypes 函数对象被就地改写签名
+
+旧 `monitors_mac._ns_screen_frames()` 这么写：
+
+```python
+objc.objc_msgSend.restype = ctypes.c_void_p
+objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+arr = objc.objc_msgSend(cls, objc.sel_registerName(b"screens"))
+...
+objc.objc_msgSend.restype = NSRect          # ← 同一个函数对象，又被改
+f = objc.objc_msgSend(scr, sel_frame)
+```
+
+关键点：**ctypes 的 `CDLL.__getattr__` 会把取到的函数对象缓存到 CDLL 实例上**，
+所以 `objc.objc_msgSend` 是**同一个对象**；而 `monitors_mac._objc` 是**模块级
+全局**，于是这份 `restype/argtypes` 是**跨线程共享的可变状态**。
+
+并发调用方（两条路径都到 `_ns_screen_frames`）：
+
+| 线程 | 路径 | 频率 |
+|---|---|---|
+| 主线程 | `_poll_display`（`after` 定时器）→ `enum_monitors(force=True)` → `_compute_work_areas` | 每 1.5s |
+| 热键 worker 线程 | `b.snap_active()` / `move_active_to_next_monitor()` → `enum_monitors()` | 每次热键 |
+
+两边交错改写同一份签名 → 互相把对方踩坏 → ctypes 按**错误签名**调用
+`objc_msgSend` → 指针被当成另一种类型解释 → 段错误。
+
+**可复现**：4 线程并发跑 `_ns_screen_frames()`，几秒内即打出成片
+`读取 NSScreen 失败: 'NSRect' object cannot be interpreted as ctypes.c_void_p`
+/ `this function takes at least 3 arguments (2 given)`。
+
+### 修复（`monitors_mac.py`）
+
+1. **每种调用签名预编译一个独立的 `CFUNCTYPE`**（`ptr` / `uint` / `at` / `rect`），
+   签名在创建时固定，调用期间不再被改写 —— 天然线程安全。
+   用 `ctypes.CFUNCTYPE(...)(("objc_msgSend", objc))` 按「名字, 库」取地址，
+   避开 `CDLL.__getattr__` 的函数对象缓存。
+2. **锁串行化整个 objc 调用序列**（`_objc_lock`）：NSScreen 不是线程安全的，
+   同一时刻只允许一个线程进入。
+3. `_load_objc()` 加一次性初始化锁，避免并发首次加载时出现半初始化状态。
+4. `count` 截断到 ≤16：这是从 ObjC 侧读回的原生值，异常时 `range()` 会
+   构造超大列表把进程拖死。
+
+**注意**：`dock_icon_mac.set_dock_icon()` 与 `mac_glass.apply()` 也改写
+`objc_msgSend` 签名，但它们**只在启动时主线程调用一次**，且各自持有独立的
+CDLL 实例（`mac_glass._ObjC.__init__` 每次 `LoadLibrary` 新建），**不用改**。
+只有 `monitors_mac._objc` 是模块级共享且在轮询路径上被反复并发调用。
+
+**测试**：`tests/test_objc_thread_safety.py` 6 例。关键断言是
+「调用前后共享 `objc_msgSend` 的 `restype/argtypes` 必须原样不变」
+（断言前先把签名重置成基线，避免用例顺序依赖导致假通过）；
+并发用例同时断言日志里没有出现「读取 NSScreen 失败」。
+
+**验证**：修复前把实现回退 → 签名断言失败（restype 变成 `NSRect`）+
+并发用例捕获到 12 次签名错乱；修复后全绿。全套 **698 例 OK（skipped=73）**
+（基线 687 + 三栏自愈 5 + 本次 6）。
 
 ## 3. 已知平台限制（不要「修」，已文档化）
 
