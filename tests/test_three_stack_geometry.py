@@ -307,5 +307,237 @@ class TestThreeStackLearnsClamp(unittest.TestCase):
         self.assertLessEqual(self.rect["C::c"][1] + self.rect["C::c"][3], bottom + 8)
 
 
+@unittest.skipIf(sys.platform != "darwin",
+                 "本类驱动 windows_mac.snap_three_stack 的真实代码路径；"
+                 "Windows 侧另有实现。")
+class TestThreeStackLearnsMaxCap(unittest.TestCase):
+    """App 有**最大尺寸**时，格子必须让位，三栏不能硬塞。
+
+    真机 2026-11-28 竖屏三栏实测（Mi 竖屏 work 1512x2048）：
+      下=System Settings，请求 w=1152 实测只有 754（App 最大窗宽）；
+      下=千问办公控制器，请求 h=672 实测只有 260（固定尺寸面板）。
+    这类「写大了被顶回更小」与「写小了被顶大」方向相反，但同样会让三段
+    接不上：格子按理想等分切，窗口却撑不满，末段底边离屏底差一大截
+    （实测 560 vs 982）。
+
+    四宫格早已处理这一类（_QUAD_MAX_CACHE + 只收紧不放宽 + 二趟重排），
+    三栏只学了最小尺寸、没学尺寸上限。这里断言三栏排完应当：
+      ① 实测到的上限被记进 _QUAD_MAX_CACHE；
+      ② 末段格子不再要求超过 App 能给的尺寸（不会被顶回）；
+      ③ 三段按实测几何首尾相接、不越过工作区底边。
+    """
+
+    def setUp(self):
+        self._prev_set = wm.set_window_rect
+        self._prev_fresh = wm._fresh_rect
+        self._prev_cg = wm._cg_rect
+        self._prev_list = wm.list_target_windows
+        self._prev_mons = wm.monitors.enum_monitors
+        self._prev_save = wm._quad_cache_save
+        self._prev_pin = getattr(wm, "_pinned_target", None)
+        self._saved_min = dict(wm._QUAD_MIN_CACHE)
+        self._saved_max = dict(wm._QUAD_MAX_CACHE)
+        self._saved_strip = dict(wm._TOP_STRIP_CACHE)
+
+        self.WORK = (1512, -1066, 1152, 2048)
+        # bot 是固定尺寸面板：无论请求多大，实测就是 480x260。
+        self.REAL_CAP = {"C::c": (480, 260)}
+
+        self.writes = []
+        self.rect = {}
+        self.save_calls = []
+
+        def fake_set(hwnd, x, y, w, h, activate=True, **_k):
+            self.writes.append((hwnd, (x, y, w, h)))
+            cap = self.REAL_CAP.get(hwnd)
+            if cap:
+                self.rect[hwnd] = (x, y, cap[0], cap[1])
+            else:
+                self.rect[hwnd] = (x, y, w, h)
+            return True
+
+        wm.set_window_rect = fake_set
+        wm._fresh_rect = lambda h: self.rect.get(h, (0, 0, 0, 0))
+        wm._cg_rect = lambda h: self.rect.get(h, (0, 0, 0, 0))
+        wm.list_target_windows = lambda: [
+            {"hwnd": "A::a", "owner": "A", "name": "a", "pid": 42001,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "B::b", "owner": "B", "name": "b", "pid": 42002,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "C::c", "owner": "C", "name": "c", "pid": 42003,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+        ]
+        wm.monitors.enum_monitors = lambda force=False: [
+            Mon("Mi", *self.WORK[:2], self.WORK[2], self.WORK[3], *self.WORK)]
+        wm._quad_cache_save = lambda: self.save_calls.append(1)
+        wm._pinned_target = None
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MAX_CACHE.clear()
+        wm._TOP_STRIP_CACHE.clear()
+
+    def tearDown(self):
+        wm.set_window_rect = self._prev_set
+        wm._fresh_rect = self._prev_fresh
+        wm._cg_rect = self._prev_cg
+        wm.list_target_windows = self._prev_list
+        wm.monitors.enum_monitors = self._prev_mons
+        wm._quad_cache_save = self._prev_save
+        wm._pinned_target = self._prev_pin
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MIN_CACHE.update(self._saved_min)
+        wm._QUAD_MAX_CACHE.clear()
+        wm._QUAD_MAX_CACHE.update(self._saved_max)
+        wm._TOP_STRIP_CACHE.clear()
+        wm._TOP_STRIP_CACHE.update(self._saved_strip)
+
+    def test_cap_is_learned_into_max_cache(self):
+        """实测到的尺寸上限必须记进 _QUAD_MAX_CACHE（与四宫格同源）。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertIn("C::c", wm._QUAD_MAX_CACHE,
+                      "三栏应把实测到的尺寸上限记进缓存")
+        cap = wm._QUAD_MAX_CACHE["C::c"]
+        self.assertEqual(cap[0], self.REAL_CAP["C::c"][0])
+        self.assertEqual(cap[1], self.REAL_CAP["C::c"][1])
+
+    def test_bottom_band_does_not_exceed_app_cap(self):
+        """末段请求的格子高度不得超过 App 能给的 260（否则会被顶回）。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        bot_band = None
+        for h, r in reversed(self.writes):
+            if h == "C::c":
+                bot_band = r
+                break
+        self.assertIsNotNone(bot_band)
+        self.assertLessEqual(bot_band[3], self.REAL_CAP["C::c"][1],
+                             "末段格子高度不应超过 App 的实测上限")
+
+    def test_no_overflow_past_work_bottom(self):
+        """按实测几何：三段首尾相接，末段不越过工作区底边（982）。"""
+        wl, wt, ww, wh = self.WORK
+        bottom = wt + wh
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        seq = [self.rect[h] for h in ("A::a", "B::b", "C::c")]
+        for r in seq:
+            self.assertLessEqual(r[1] + r[3], bottom + 8,
+                                 f"窗口 {r} 越过工作区底边 {bottom}")
+        self.assertGreaterEqual(seq[1][1], seq[0][1] + seq[0][3] - 8)
+        self.assertGreaterEqual(seq[2][1], seq[1][1] + seq[1][3] - 8)
+
+    def test_bottom_band_is_flush_with_work_bottom(self):
+        """末段必须贴住工作区底边（982），不能浮在中间、底部空一大截。
+
+        末段只有 260 高（App 固定尺寸）时，空出来的 422px 应补给上/中段，
+        末段仍贴底——否则用户看到的是「三个窗口挤在上半屏、下面一大片空」。
+        """
+        wl, wt, ww, wh = self.WORK
+        bottom = wt + wh
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        bot = self.rect["C::c"]
+        self.assertAlmostEqual(bot[1] + bot[3], bottom, delta=8,
+                               msg="末段底边应贴住工作区底边 %d，实测 %d"
+                                   % (bottom, bot[1] + bot[3]))
+
+    def test_learned_cap_is_persisted(self):
+        """学到尺寸上限后必须落盘，跨会话生效。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertGreaterEqual(len(self.save_calls), 1,
+                                "学到新的尺寸上限后应调用 _quad_cache_save 落盘")
+
+
+@unittest.skipIf(sys.platform != "darwin",
+                 "本类驱动 windows_mac.snap_three_stack 的真实代码路径；"
+                 "Windows 侧另有实现。")
+class TestThreeStackTopPushNotMistakenForCap(unittest.TestCase):
+    """顶边被菜单栏下压，不许被误判成 App 的尺寸上限。
+
+    真机 2026-11-28 竖屏三栏实测：顶段 WorkBuddy 请求 h=684，macOS 把顶边
+    下压 31px，place_tile 补偿后实际写入 653。旧的上限判定拿「请求高度」
+    与「读回高度」比，653 < 684 就把 653 当成了 App 的尺寸上限并写进缓存——
+    可它其实是菜单栏占位，把上限记进去会让这个窗口**永久**只能占 653 高。
+
+    正确基准是「实际写入的高度」（place_tile 的返回值，含下压补偿）。
+    """
+
+    def setUp(self):
+        self._prev_set = wm.set_window_rect
+        self._prev_fresh = wm._fresh_rect
+        self._prev_cg = wm._cg_rect
+        self._prev_list = wm.list_target_windows
+        self._prev_mons = wm.monitors.enum_monitors
+        self._prev_pin = getattr(wm, "_pinned_target", None)
+        self._saved_min = dict(wm._QUAD_MIN_CACHE)
+        self._saved_max = dict(wm._QUAD_MAX_CACHE)
+        self._saved_strip = dict(wm._TOP_STRIP_CACHE)
+
+        self.WORK = (1512, -1066, 1152, 2048)
+        self.PUSH = 31          # 菜单栏下压
+        self.writes = []
+        self.rect = {}
+
+        def fake_set(hwnd, x, y, w, h, activate=True, **_k):
+            self.writes.append((hwnd, (x, y, w, h)))
+            # 贴工作区顶边（y == work_top）时，系统把顶边下压 PUSH；
+            # 其它位置不动。补偿后 place_tile 会以 y=-1035 重写一次高度。
+            eff_y = y + self.PUSH if y == self.WORK[1] else y
+            self.rect[hwnd] = (x, eff_y, w, h)
+            return True
+
+        def fake_fresh(hwnd):
+            return self.rect.get(hwnd, (0, 0, 0, 0))
+
+        def fake_cg(hwnd):
+            # 写入前后的 CG 几何必须不同，否则 place_tile 认为「写没生效」
+            # 而放弃高度补偿（真机上写入生效时 CG 几何是变的）。
+            r = self.rect.get(hwnd)
+            if r is None:
+                return (0, 0, 0, 0)
+            return (r[0], r[1] - self.PUSH if r[1] != self.WORK[1] else r[1],
+                    r[2], r[3])
+
+        wm.set_window_rect = fake_set
+        wm._fresh_rect = fake_fresh
+        wm._cg_rect = fake_cg
+        wm.list_target_windows = lambda: [
+            {"hwnd": "A::a", "owner": "A", "name": "a", "pid": 43001,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "B::b", "owner": "B", "name": "b", "pid": 43002,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "C::c", "owner": "C", "name": "c", "pid": 43003,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+        ]
+        wm.monitors.enum_monitors = lambda force=False: [
+            Mon("Mi", *self.WORK[:2], self.WORK[2], self.WORK[3], *self.WORK)]
+        wm._pinned_target = None
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MAX_CACHE.clear()
+        wm._TOP_STRIP_CACHE.clear()
+
+    def tearDown(self):
+        wm.set_window_rect = self._prev_set
+        wm._fresh_rect = self._prev_fresh
+        wm._cg_rect = self._prev_cg
+        wm.list_target_windows = self._prev_list
+        wm.monitors.enum_monitors = self._prev_mons
+        wm._pinned_target = self._prev_pin
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MIN_CACHE.update(self._saved_min)
+        wm._QUAD_MAX_CACHE.clear()
+        wm._QUAD_MAX_CACHE.update(self._saved_max)
+        wm._TOP_STRIP_CACHE.clear()
+        wm._TOP_STRIP_CACHE.update(self._saved_strip)
+
+    def test_top_push_is_not_recorded_as_size_cap(self):
+        """顶边下压不得写进 _QUAD_MAX_CACHE（那会让它永久只能占矮格子）。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertNotIn("A::a", wm._QUAD_MAX_CACHE,
+                         "菜单栏下压不是 App 尺寸上限，不该记进 _QUAD_MAX_CACHE")
+
+
 if __name__ == "__main__":
     unittest.main()

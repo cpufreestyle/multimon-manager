@@ -1851,33 +1851,64 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
                 for h in (top_hwnd, mid_hwnd, bot_hwnd)]
     except Exception:  # noqa: BLE001  缓存异常退回理想等分
         mins = [0, 0, 0]
+    # 尺寸上限（App 的最大窗口尺寸）：真机 System Settings 最大窗宽 754、
+    # 千问办公控制器固定 480x260。格子必须让位给它，否则这一段撑不满、
+    # 三段接不上。四宫格用同一份缓存（_QUAD_MAX_CACHE）。
+    # 这里是 {hwnd: (max_w, max_h)}，切分时要的是**按段顺序的高度上限**。
+    try:
+        maxes = {h: _QUAD_MAX_CACHE[h]
+                 for h in (top_hwnd, mid_hwnd, bot_hwnd)
+                 if h in _QUAD_MAX_CACHE and _QUAD_MAX_CACHE[h]}
+    except Exception:  # noqa: BLE001  缓存异常忽略上限
+        maxes = {}
+
+    def _cap_heights():
+        """当前三段的高度上限列表（按 上/中/下 顺序，0 = 无上限）。"""
+        out = []
+        for h in (top_hwnd, mid_hwnd, bot_hwnd):
+            cap = (maxes.get(h) or (0, 0))[1] or 0
+            out.append(int(cap))
+        return out
 
     # 顶边不可达条带（菜单栏）必须先从可用高度里扣掉：macOS 不接受窗口盖住
     # 菜单栏，贴顶写入会被整体下压 31px。不扣就会让顶段压住中段 31px（中段
     # 标题栏被盖 → 用户觉得「这扇窗拖不动」）。条带按屏缓存，首次靠实测学习。
     key = _top_strip_key(mon)
     strip = max(0, int(_TOP_STRIP_CACHE.get(key, 0)))
-    # 学习循环：每趟先按当前 strip/mins 排一遍，再读回实测：
+    # 学习循环：每趟先按当前 strip/mins/maxes 排一遍，再读回实测：
     #   ① 顶段实际起点比 work_top 低 → 菜单栏占住的顶边条带，扣掉后重分剩余；
     #   ② 某段读回比它的格子更高 → App 最小尺寸把窗口顶大，记下这个下限，
     #      下一趟 _three_stack_heights 会按 balanced_band_lengths 给它留够位置，
-    #      不再顶大后压出工作区底边（真机 zenclean 752 顶大末段、压出 80px 即此）。
+    #      不再顶大后压出工作区底边（真机 zenclean 752 顶大末段、压出 80px 即此）；
+    #   ③ 某段读回比它的格子更小 → App 有最大尺寸（真机 System Settings 最大
+    #      窗宽 754、千问办公控制器固定 480x260），格子让位给它，否则这一段
+    #      撑不满、三段接不上（末段底边离屏底差一大截）。
     # 学到任一约束就带上新值重排，最多学 3 轮后强制收尾，最后一趟必按最新
-    # strip/mins 写到位。热缓存（条带已缓存 + 最小高已知）下第一趟即不变 →
-    # 仍只写 3 次，与原实现一致。四宫格早已这样自愈（_quad_min_remember + 二趟），
-    # 三栏此前只学条带、不学最小尺寸，导致被顶大的末段每次都压出底边。
+    # strip/mins/maxes 写到位。热缓存（条带已缓存 + 最小高已知）下第一趟即不变
+    # → 仍只写 3 次，与原实现一致。四宫格早已这样自愈（_quad_min_remember +
+    # _QUAD_MAX_CACHE + 二趟），三栏此前只学条带、不学尺寸约束，导致被顶大的
+    # 末段每次都压出底边、被顶小的末段每次都接不上。
     learned_min = False
+    learned_max = False
     rounds = 0
     while True:
         avail = max(1, wh - strip)
-        heights = _three_stack_heights(avail, mins)
+        heights = _three_stack_heights(avail, mins, maxes=_cap_heights())
         y = wt + strip
+        # 每段「实际写入的目标高度」。顶段走 place_tile，它会把系统下压的像素
+        # 从高度里扣掉（684 → 653），返回的才是真正写进去的高度——比对读回时
+        # 必须拿它当基准，否则会把「菜单栏下压 31px」误判成 App 的尺寸上限
+        # （四宫格 _quad_write 早就踩过这个坑，注释在 place_tile 上）。
+        want_h = []
         for i, (hwnd, h) in enumerate(zip((top_hwnd, mid_hwnd, bot_hwnd),
                                            heights)):
             if i == 0:
-                place_tile(hwnd, wl, y, ww, h, activate=False)
+                _ay, ah, _pushed = place_tile(hwnd, wl, y, ww, h,
+                                              activate=False)
+                want_h.append(int(ah))
             else:
                 set_window_rect(hwnd, wl, y, ww, h, activate=False)
+                want_h.append(int(h))
             y += h
         if rounds >= 3:
             break
@@ -1889,13 +1920,18 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
         if valid_top:
             learned = int(got_top[1]) - int(wt)
             if (strip < learned <= 120
-                    and abs(int(got_top[3]) - int(heights[0])) <= 8):
+                    and abs(int(got_top[3]) - int(want_h[0])) <= 8):
                 strip = learned
                 _TOP_STRIP_CACHE[key] = strip
                 changed = True
                 logger.info("三栏：顶边不可达 %dpx（菜单栏），按剩余高度重排", strip)
         # ② 最小尺寸钳制学习：读回比格子更高 → App 把窗口顶大了，记回缓存，
         #    留给下一趟按下限重排（与四宫格 _quad_min_remember 同源）。
+        # ③ 尺寸上限学习：读回比格子更小 → App 把窗口钳在更小处（最大尺寸），
+        #    记进 _QUAD_MAX_CACHE，下一趟把这一格缩到它能接受的大小，余量
+        #    让给其它段（与四宫格 clamped 同一套语义）。
+        #    两个方向必须分开：顶大是「下限」，顶小是「上限」，混在一起会让
+        #    格子既收不下也撑不满。
         for i, hwnd in enumerate((top_hwnd, mid_hwnd, bot_hwnd)):
             if i == 0:
                 act = got_top if valid_top else None
@@ -1904,18 +1940,41 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
             if not act or act == (0, 0, 0, 0):
                 continue
             real_h = int(act[3])
-            if (real_h > int(heights[i]) + _THREE_STACK_CLAMP_TOL
+            if (real_h > int(want_h[i]) + _THREE_STACK_CLAMP_TOL
                     and real_h > mins[i] and 0 < real_h <= avail):
                 mins[i] = real_h
                 _quad_min_remember(hwnd, (int(act[2]), real_h))
                 learned_min = True
                 changed = True
                 logger.info("三栏：%s 最小高 %dpx 顶大（格子仅 %dpx），按下限重排",
-                            hwnd.split("::")[0], real_h, int(heights[i]))
+                            hwnd.split("::")[0], real_h, int(want_h[i]))
+                continue
+            # 上限：这一段被要求放大，实测却更小 → App 的最大尺寸上限。
+            # 只在「确实要求放大」时判定（读回更小也可能只是几何约束，
+            # 比如顶段被菜单栏下压后高度变短），否则会把上限记错、永久卡死。
+            # 比对基准是 want_h（实际写入的高度，含顶边下压补偿），不是理想
+            # 高度 heights[i]——否则菜单栏下压的 31px 会被当成尺寸上限。
+            if (int(want_h[i]) - real_h > _THREE_STACK_CLAMP_TOL
+                    and real_h > 0):
+                old_cap = maxes.get(hwnd) or (0, 0)
+                new_cap = (int(act[2]), real_h)
+                # 每轮只收紧不放宽：读回可能取到收缩中间帧，放宽会让格子来回跳。
+                merged = tuple(
+                    (min(o, n) if (o and n) else (o or n))
+                    for o, n in zip(old_cap, new_cap))
+                if merged != old_cap:
+                    maxes[hwnd] = merged
+                    _quad_max_remember(hwnd, merged)
+                    learned_max = True
+                    changed = True
+                    logger.info(
+                        "三栏：%s 最大尺寸 %dx%d（要求 %dx%d），缩格让位",
+                        hwnd.split("::")[0], merged[0], merged[1],
+                        int(act[2]), want_h)
         if not changed:
             break
         rounds += 1
-    if learned_min:
+    if learned_min or learned_max:
         _quad_cache_save()
     _osa('tell application "' + top_w['owner'] + '" to activate')
     logger.info("三栏排列完成: 上=%s 中=%s 下=%s（屏幕 %s）", top_hwnd, mid_hwnd,
@@ -1938,21 +1997,74 @@ def _top_strip_key(mon):
             height)
 
 
-def _three_stack_heights(total, mins):
-    """三段高度：有下限就先用带长算法满足下限，否则理想等分（余数摊前）。"""
+def _three_stack_heights(total, mins, maxes=None):
+    """三段高度：有下限就先用带长算法满足下限，否则理想等分（余数摊前）。
+
+    maxes：可选 **按段顺序**的高度上限列表 [cap0, cap1, cap2]（0 = 无上限），
+    表示该段能接受的最大高度（App 的最大尺寸）。上限段按上限贴住，余量让给
+    其它段——否则这一段撑不满、三段接不上（真机 System Settings 最大窗宽
+    754、竖排时下方留大片空白）。
+    """
     total = max(1, int(total))
     try:
         vals = [int(m or 0) for m in (mins or [])]
     except (TypeError, ValueError):
         vals = []
+    caps = []
+    if maxes:
+        try:
+            caps = [int(v or 0) for v in maxes]
+        except (TypeError, ValueError):
+            caps = []
+        if len(caps) != 3:
+            caps = []
     if len(vals) == 3 and any(v > 0 for v in vals):
         got, _ok = grid_plan.balanced_band_lengths(
             total, [(v, 0) for v in vals])
         if len(got) == 3 and sum(got) == total:
-            return got
+            return _apply_height_caps(got, caps)
     base = total // 3
     rem = total - base * 3
-    return [base + (1 if i < rem else 0) for i in range(3)]
+    heights = [base + (1 if i < rem else 0) for i in range(3)]
+    return _apply_height_caps(heights, caps)
+
+
+def _apply_height_caps(heights, caps):
+    """把超过各段上限的高度削到上限，削掉的像素让给前面的段。
+
+    三栏是自上而下排列、末段固定占住屏幕底部，所以余量必须**优先补给前面的
+    段**（靠上的），而不是轮转补给——轮转补给会让末段浮在中间、底部空出
+    一大截（真机末段只有 260 高时，底部会空 251px）。
+
+    只在上限真实有效（0 < cap < 分配高度）时生效；没有上限的段（cap=0）
+    不参与限制。所有段都到上限时按顺序补齐——宁可有一段略超，也不能留缝。
+    """
+    if not caps or len(caps) != len(heights):
+        return heights
+    if not any(0 < c < heights[i] for i, c in enumerate(caps)):
+        return heights
+    out = list(heights)
+    over = sum(max(0, out[i] - caps[i]) for i in range(len(out))
+               if caps[i] > 0)
+    if over <= 0:
+        return out
+    out = [min(out[i], caps[i]) if caps[i] > 0 else out[i]
+           for i in range(len(out))]
+    # 余量补给：先给前面的段（越靠前优先），保证末段能贴住底部。
+    guard = 0
+    while over > 0 and guard < 512:
+        guard += 1
+        progressed = False
+        for i in range(len(out) - 1, -1, -1):
+            if over <= 0:
+                break
+            if caps[i] == 0 or out[i] < caps[i]:
+                out[i] += 1
+                over -= 1
+                progressed = True
+        if not progressed:
+            break
+    return out
 
 
 def _two_band_lengths(total, mins):
@@ -2061,6 +2173,26 @@ def _quad_min_remember(hwnd, size):
         return
     _QUAD_MIN_CACHE[hwnd] = (int(size[0]), int(size[1]))
     _QUAD_CACHE_STAMP[hwnd] = time.time()
+
+
+def _quad_max_remember(hwnd, size):
+    """把实测到的尺寸上限写进缓存（0 表示该轴没有上限）。
+
+    与最小尺寸同源但方向相反：最小尺寸是 App 拒绝更小，尺寸上限是 App
+    拒绝更大（真机「系统设置」最大窗宽 754）。只收紧不放宽——放宽会让
+    格子来回跳、永远不收敛。
+    """
+    if not size:
+        return
+    w = int(size[0] or 0)
+    h = int(size[1] or 0)
+    if w <= 0 and h <= 0:
+        return
+    old = _QUAD_MAX_CACHE.get(hwnd) or (0, 0)
+    merged = tuple(
+        (min(o, n) if (o and n) else (o or n))
+        for o, n in zip(old, (w, h)))
+    _QUAD_MAX_CACHE[hwnd] = merged
 
 
 def _quad_cache_file():
