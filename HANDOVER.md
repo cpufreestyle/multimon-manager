@@ -1,77 +1,99 @@
-# 交接 — multimon-manager（2026-11-22：UI 玻璃效果 + 崩溃恢复弹窗根治）
+# 交接 — multimon-manager（2026-11-28：UI 毛玻璃 + 「无法打开程序」根治）
 
 > 本文件是**当前**交接入口，读完即可接管。
 > 代码根：`/Users/a1-6/AI Shared/repo/multimon-manager/`
-> 版本 0.3.2 · 全套单测通过 · `master` 与 `origin/master` **同步**，HEAD `fd69e2d`（以 `git log -1` 为准）
-> 运行形态：`dist/多屏管理器.app`（桌面快捷方式 `~/Desktop/多屏管理器`，Finder alias）
-> 上一轮（2026-11-08：启动下拉、授权提示、顶边补偿、容量提示）的细节保留在 §2.1–§2.6。
-
-## 0.1 本轮增量（UI 玻璃 / 紧凑布局）
-
-- 新增 `mac_glass.py`：纯 ctypes 调系统 Objective-C runtime，给 Tk 主窗口
-  挂 `NSVisualEffectView`（`UnderWindowBackground`），不引入 PyObjC。
-- 玻璃视图插在 Tk 控件底层，不拦截点击；失败自动回退普通界面。
-  禁用方式：环境变量 `MMM_GLASS=0`。
-- `main.py` 在 `ui.App` 构建完成后调用玻璃层，日志出现
-  `mac_glass: macOS 毛玻璃已启用`。
-- `ui._configure_compact_style()` 统一收紧按钮、下拉、单选、卡片 padding。
-  窗口工具吸附按钮保持三行，但分组更清楚、间距更小；两行版本经
-  `tests/test_snap_rows_mapped.py` 验证会丢「释放窗口/暂存/取回/测最小尺寸」
-  的映射，不能回退。
-- 真机截图验证：主窗口 820×712，玻璃效果可见，三行按钮完整映射。
-
-## 0.2 本轮增量（无法打开程序 → 唤醒 + 接管）
-
-**现象**：双击 App 毫无反应，窗口也不出现；日志里只有一行
-「已有实例在运行，退出」。
-
-**根因链（三处叠加，缺一不可）**：
-
-1. 主窗口被关掉时走 `on_close` → `root.withdraw()`，**进程不退出**，
-   于是单例锁一直被占着，此后任何一次启动都撞上「已有实例在运行」。
-2. 第二次启动的处理是「记一行日志就 `return`」——**静默退出**，
-   窗口藏在托盘里，用户看到的就是「双击没反应 / 无法打开程序」。
-3. 托盘命令轮询链是「先执行 `_poll_command()` 再排下一次 `after`」：
-   任何一次异常（tkinter 会静默吞掉回调异常）都发生在 `after()` 之前，
-   **整条轮询链永久断掉**——托盘按钮从此全部失效，旧实例再也唤不醒。
-
-**修法**：
-
-- `ui._start_command_poll()`：先排下一次 `after` 再执行本次，并用
-  try/except 包住，单条命令出错不再拖垮整条链。
-- `ui.show()`：分步 try/except，`deiconify/lift` 成功即算唤醒成功；
-  结束时写 `cmd_channel.ack_open("ok"/"fail")` 回执。
-- `cmd_channel`：新增 `ACK_FILE` 回执文件；`send()` 带上发送者 pid。
-- `main.py`：锁文件写入持有者 PID（`_acquire_lock`，用 `O_RDWR|O_CREAT`
-  而非 `"w"`，否则会抹掉在跑实例记的 PID）；第二次启动时
-  ① 发 `open` 命令 → ② 等回执（3s）→ ③ 再独立查一次主窗口是否真在屏上
-  （托盘面板也叫「多屏管理器」，必须用 `·` 后缀 + 宽度 ≥600 区分）
-  → ④ 都失败才判定旧实例僵死 → ⑤ 杀掉旧实例及其托盘/守护子进程后接管。
-- `_take_over_stale_instance()` 按 PPID 精确点名子进程，**不用 `pkill -f`**：
-  宽松模式会连「命令行里提到该字符串的别的进程」（实测把调用方 shell
-  一起带走，exit 137）一起杀掉。
-
-**真机验证**：点关闭按钮隐藏主窗口 → 再启动 App → 日志
-`已向已有实例发送 open command` → `已有实例已恢复显示窗口`（364ms），
-ack 文件内容 `ok 48405`，主窗口重新出现在屏幕上，实例数不增加。
-
-**未解决（平台限制）**：macOS 双击 .app 若系统判定「已在运行」，可能只做
- 激活而不新建进程，此时走不到本流程；托盘面板是独立进程，它的窗口在
- `NSApp.windows` 里找不到，需靠点击托盘图标唤起。
+> 版本 0.3.2 · `master` 与 `origin/master` **同步**，HEAD `78e50f8`（以 `git log -1` 为准）
+> 运行形态：`dist/多屏管理器.app`（源码分发：launcher 选一个能 import tkinter 的
+> python 跑 `main.py`；桌面快捷方式 `~/Desktop/多屏管理器`）
+> 上一轮（四格「排完就废」、顶边下压、容量预检、崩溃恢复弹窗）的细节保留在 §2.1–§2.10。
 
 ## 0. 一分钟速览
 
 | 项 | 值 |
 |---|---|
-| 本轮根因 A | 四个排列处理器排完立刻 `release_window()`，把自己刚写进 `push_undo` / `remember_arranged` 的记忆删掉 → 「撤销移动」「回摆放位」对刚排的窗口全部失效 |
-| 本轮根因 B | AX 兜底无条件改用主窗口，把用户点名的 `#3` 覆盖成 `window 1` → UU远程等同名多窗口，排第 3 扇动的却是第 1 扇 |
-| 本轮根因 C | 13 个吸附按钮挤在一行，自然宽 1005px > 最小尺寸下可视宽约 775px；**packer 装不下就不映射末尾控件** → 「释放窗口 / 暂存 / 取回」对象还在、command 还绑着，但用户看不见也点不到 |
-| 修复 A | 删掉 `_snap_two_side_by_side` / `_snap_three_stack` / `_snap_four_quad` / `_fill_grid` 里的自动释放块；释放只由用户点「释放窗口」触发（`ui.py:574`） |
-| 修复 B | `_ax_window_by_geometry` / `_ax_window_by_name` 增 `seq` 参数，带显式序号时禁用主窗口兜底（`windows_mac.py:1026` / `:1098`），4 个调用点全部传 `seq` |
-| 修复 C | 吸附按钮拆成三行（8 整/半屏 + 8 三分之一/四角 + 5 记忆/暂存），`ui.py:791`；顺带删掉从未被调用的 `release_all_windows()` |
-| 测试 | `python@3.14` 全套 **583 例 OK（skipped=1）**，用隔离 `TMPDIR` 跑，**没停正在运行的 App**（见 §1.1 + §2.8 看门狗） |
-| 真机 | 重打包 + 重启后走托盘命令通道真排了一次 2×2：RV200 Pro 上 3 个窗口 0 重叠 0 越界，第 4 个被容量预检挡下（详见 §2.7） |
-| git | 代码 HEAD `4187716`，**本地领先 origin/master 1 个提交，用户明确选择先不推送**；**工作区另有 15 个未提交项**（省电守护 `power_guard.py` + 全量单测挂死修复，见 §2.8），全部未 commit |
+| 当前 HEAD | `78e50f8`（`master` 与 `origin/master` 同步，工作区干净） |
+| 版本 | 0.3.2 |
+| 测试基线 | `python@3.14` 全套 **687 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
+| 运行形态 | `dist/多屏管理器.app` —— launcher 选一个真能 `import tkinter` 的 python 跑 `main.py` |
+| 最近三条修复 | ① 关窗不再弹模态框（否则事件循环假死）② 二次启动唤醒已有实例 ③ 僵死实例自动接管 |
+| 最近一条功能 | macOS 原生毛玻璃（`mac_glass.py`）+ 紧凑控件样式 |
+| 单例锁 | `$TMPDIR/multimon_manager.lock`，**内容是主进程 PID**（新版本才有；旧版本是空文件） |
+| 命令通道 | `$TMPDIR/multimon-manager.cmd`（命令；`send()` 写入时带发送者 pid）与 `$TMPDIR/multimon-manager.open.ack`（唤醒回执 `ok|fail <pid>`） |
+| 排障第一站 | `$TMPDIR/multimon-manager.log`（**不是** `/tmp`，macOS 是 per-user TMPDIR） |
+
+## 0.2 最近三轮增量（2026-11-22 ~ 28）
+
+### A. UI 毛玻璃 + 紧凑布局（`05033c1`）
+
+- 新增 `mac_glass.py`：**纯 ctypes** 调系统 Objective-C runtime，给 Tk 主窗口挂
+  `NSVisualEffectView`（`NSVisualEffectMaterialUnderWindowBackground`），
+  不引入 PyObjC（项目「零第三方依赖」是硬约束）。
+- 窗口 `setOpaque:NO` + 清空背景 + `titlebarAppearsTransparent`；玻璃视图用
+  `addSubview:positioned:relativeTo:` 插到底层（`NSWindowBelow`），
+  **不拦截点击**，Tk 控件照常接收鼠标。
+- 任何一步失败都 `logger.warning` 后回退普通界面，绝不影响排列功能。
+  关闭方式：环境变量 `MMM_GLASS=0`。
+- 真机验证：`screencapture -l <CGWindowID>` 抓单窗口能看出背后内容透出；
+  运行日志出现 `mac_glass: macOS 毛玻璃已启用`。
+- `ui._configure_compact_style()` 统一收紧 TButton / TCheckbutton /
+  TRadiobutton / TCombobox / TSpinbox / TLabelframe 的 padding。
+- 窗口工具的吸附按钮**必须保持三行**：两行版本经
+  `tests/test_snap_rows_mapped.py` 实测会丢掉「释放窗口 / 暂存 / 取回 /
+  测最小尺寸」四个按钮的映射（Tk packer 装不下就静默不映射，对象还在、
+  command 还绑着，用户就是点不到）。
+
+### B. 「无法打开程序」根治（`018bdcf` / `804bcc0` / `78e50f8`）
+
+**现象**：双击 App 毫无反应、主窗口不出现；日志只有一行
+「已有实例在运行，退出」。
+
+**根因是四条叠加**（少一条都不会同时满足「点不开 + 进程还在」）：
+
+1. `on_close` 只 `root.withdraw()`，进程不退出 → 单例锁一直被占。
+2. 第二次启动走「记一行日志就 `return`」→ **静默退出**，用户零反馈。
+3. `on_close` 首次关闭弹 `messagebox.showinfo` —— **模态框会阻塞整个 Tk
+   事件循环**，`root.after` 定时器全部停摆，托盘命令轮询收不到。这是
+   「假死」的真凶：窗口藏着、进程活着，但任何唤醒命令都没人处理。
+4. `_start_command_poll` 是「先 `_poll_command()` 再 `after()`」，一次异常
+   就永久断链（tkinter 会吞掉回调异常，只往 stderr 打）。
+
+**修法**：
+
+| 位置 | 改动 |
+|---|---|
+| `ui.on_close` | 去掉模态 messagebox，改状态栏提示 + 日志，事件循环不中断 |
+| `ui._start_command_poll` | **先排下一次 `after` 再执行本次**，try/except + `logger.exception` |
+| `ui.show` | `deiconify/lift`、`_refresh_targets`、`_apply_topmost` 分步 try/except；结束写 `cmd_channel.ack_open("ok"/"fail")` |
+| `cmd_channel` | 新增 `ACK_FILE` 唤醒回执；`send()` 写入时带上发送者 pid |
+| `main._acquire_lock` | 用 `os.open(O_RDWR\|O_CREAT)` + `r+` 取代 `"w"`（`"w"` 会先清空，把在跑实例的 PID 抹掉），拿到锁后写入自身 PID |
+| `main._lock_holder_pid` | 先读锁文件里的 PID；旧版本留下的空锁文件用 `lsof -t` 反查 |
+| `main.main` | 二次启动：发 `open` → 等回执 3s → 再独立确认主窗口真在屏上 → 都失败才判僵死 → 接管 |
+| `main._take_over_stale_instance` | 杀掉**全部**本 App 残留进程（按 cwd + 包路径判定；不用 `pkill -f`，实测会连调用方 shell 一起杀、exit 137）；按启动时间过滤并排除自身/父进程，防止杀掉刚起来的自己 |
+| `main.main` 接管分支 | 接管后最多试 5 次（每次 0.6s）拿锁——内核释放 flock 有延迟 |
+
+**主窗口判定**：托盘面板标题也叫「多屏管理器」，必须用 `·` 后缀
+（「多屏管理器 · michaelqiu 出品」）**且宽度 ≥600** 才算主窗口，否则会把
+托盘面板误判成「窗口已经在屏上」。
+
+**真机验证（2026-11-28 晚，全部实测）**：
+
+- 点 X 隐藏 → 再启动 App → 日志
+  `已向已有实例发送 open 命令` → `已有实例已恢复显示窗口`（**约 1 秒**），
+  ack 文件内容 `ok 93835`，窗口回到屏幕，实例数保持 1 主 + 1 托盘。
+- 僵死/多实例残留：日志 `旧实例无响应（pid=…），结束它并接管` →
+  `已接管僵死实例，继续启动（第 1 次尝试）`，残留进程全部收敛。
+
+### C. 上游 Windows 分支合并（`e7e249c` / `bfaf0c3`）
+
+- 远端 `e7e249c` 带来 Windows 侧实现（防休眠 `SetThreadExecutionState`、
+  `windows.py` 的四宫格/容量预检、`dragsnap.py` 鼠标钩子、`install.py`
+  快捷方式、AppUserModelID、图标资源解析等），已 rebase 合入。
+- 冲突只有 `ui._start_command_poll` 一处（两边都在修同一条轮询链），
+  合并成「先排下一次 + `logger.exception`」一份实现。
+- 上游带来的 Windows 专属用例在 macOS 上会 ImportError/断言失败
+  （`test_install_shortcut_paths.py` 用 `winreg`、`test_app_icon.py` 用
+  `C:\` 路径、`test_snap_two_side_by_side.py` 顶层 `ctypes.windll`）。
+  已按平台 `skipUnless` / try-import 收敛（`bfaf0c3`），不再污染 macOS 基线。
 
 ## 1. 环境事实（接手前必读，能省几小时）
 
@@ -86,7 +108,7 @@ $ launchctl list | grep -i multimon
 
 这些进程**不是** `Python main.py` 命令行形式，`pkill -f "main.py"` 匹配不到，`ps aux | grep 多屏管理器` 也常看不到（命令行被 launchd 改写）。
 
-**首选：不停 App 也能跑全套**——锁路径跟着 `TMPDIR` 走，给它一个临时目录即可与运行中的实例完全隔离（本轮 466 例就是这么跑绿的，用户桌面不受打扰）：
+**首选：不停 App 也能跑全套**——锁路径跟着 `TMPDIR` 走，给它一个临时目录即可与运行中的实例完全隔离（本轮 687 例就是这么跑绿的，用户桌面不受打扰）：
 
 ```bash
 TD=$(mktemp -d); TMPDIR="$TD" bash run_tests.sh
@@ -95,10 +117,18 @@ TD=$(mktemp -d); TMPDIR="$TD" bash run_tests.sh
 **要清场时**（例如要验单例行为本身）：
 
 ```bash
-pkill -9 -f "多屏管理器"; sleep 1
+python3 -c "import main, os, signal; [os.kill(p, signal.SIGKILL) for p in main._our_process_pids()]"
+sleep 2
 lsof $TMPDIR/multimon_manager.lock   # 必须为空
 bash run_tests.sh
 ```
+
+`pkill -9 -f "多屏管理器"` 靠不住：主进程命令行只有 `Python main.py`，
+匹配不到，于是一个残留实例就足以让整套单例测试红掉。`main._our_process_pids()`
+按 cwd（打包运行是包内 `Resources`，源码运行是仓库根）+ 托盘完整路径判定归属，
+不会误伤别的项目。**新版本会把主进程 PID 写进锁文件**，所以
+`cat $TMPDIR/multimon_manager.lock` 就能看出是谁占着（旧版本留下的空锁文件
+由 `lsof -t` 兜底反查）。
 
 `pkill` 打中的可能只是外层 shell，**真正持锁的是它的 Python 子进程**：本轮杀完 bash 后 `lsof` 仍列出另一个 PID，按那个 PID 精确 `kill -9` 才释放。**别去删锁文件**——先 `lsof` 查清谁持着，删文件只会让下一个实例和残留进程同时跑。锁文件在
 `/private/var/folders/rz/y1d6t55x5y90zd4q09s_9x000000gn/T/multimon_manager.l`
@@ -241,7 +271,7 @@ WorkBuddy / Comet / OneNote / ChatGPT / 系统设置 / Marvis 全部一样——
 
 **测试**：`tests/test_top_push_compensation.py` 新增 6 例（补偿/不补偿/
 钳制/写入无效/缝保护/三栏无重叠）。当轮 `run_tests.sh` → `Ran 442 tests / OK`
-（当前全套 466 例，见 §0 与 §2.7）。
+（当前全套 687 例，见 §0 与 §2.7）。
 
 **真机验证**：`python3 tests/verify_stack_portrait_real.py` 三段首尾相接、
 无重叠、末段收在屏幕底（顶边内缩 31px 属菜单栏占位，判据已按「不重叠」
@@ -377,7 +407,7 @@ Qoder CN `(960,-1049,960,660)`、Tuanjie `(0,-389,1920,389)`——**0 实质重�
 - 副作用审计：全量日志 `invalid command name`=0、热键注册行=0；`settings.json` SHA256 不变；
   Dock 两个偏好键（`autohide-delay` / `autohide-time-modifier`）仍「不存在」→ **本轮没碰用户系统**。
 
-**状态**：本节全部未提交，属 §0 所述 15 个未提交项的一部分。要跑全套现在用
+**状态更正（2026-11-28）**：本节内容当时确实未提交，但已在后续提交中入库，当前 `master` 与 `origin/master` 同步、工作区干净。原文的「未提交」只描述2026-11-13 那一刻。要跑全套现在用
 `TD=$(mktemp -d); TMPDIR="$TD" bash run_tests.sh`（看门狗保护，不会再挂死）。
 
 ### 2.9 网格/并排容量预检 + 一键探测最小尺寸（2026-11-22，已提交）
@@ -413,7 +443,7 @@ Qoder CN `(960,-1049,960,660)`、Tuanjie `(0,-389,1920,389)`——**0 实质重�
 
 **测试**：`tests/test_launcher_crash_dialog.py` 3 例（假 HOME + 假 defaults + 假 python）：
 遗留 savedState 被删、三个键都写过、主进程 abort→重启链第二轮再清一次、
-`--print-python` 不写偏好。全套 **583 例 OK（skipped=1）**。
+`--print-python` 不写偏好。当时全套 **583 例 OK（skipped=1）**（现在是 687 例，多出来的主要是 Windows 侧用例与唤醒/接管回归）。
 
 **真机验证**：冷启动 5s 出界面（原要等 1 分钟）、无弹窗；手工造一个假 savedState 再重启，
 日志出现 `[launcher] 已清理遗留的 Python 窗口恢复状态`，目录确实消失。
@@ -429,23 +459,36 @@ Qoder CN `(960,-1049,960,660)`、Tuanjie `(0,-389,1920,389)`——**0 实质重�
 
 ## 4. 未决 / 下一步
 
-1. **竖屏真机脚本已修好**：`verify_stack_portrait_real.py` 与
-   `verify_portrait_zones_real.py` 现在自动找 `height > width` 的屏，找不到就
-   SKIP，不再写死「小米屏」。两者是独立脚本（入口有 `if __name__` 保护），
-   `run_tests.sh` 的 discover 不会加载，换屏后想验几何要手动跑：
+1. **工作区是干净的**：根因 A/B/C（`4187716`）、玻璃 + 紧凑布局（`05033c1`）、
+   Windows 上游合并（`e7e249c`）、唤醒/接管（`018bdcf`/`804bcc0`/`78e50f8`）
+   全部已提交并推送。改完 `.py` 记得按 §1.3 重新打包，否则改的是仓库、
+   跑的是包里的旧代码。
+2. **竖屏真机脚本**：`verify_stack_portrait_real.py` 与
+   `verify_portrait_zones_real.py` 自动找 `height > width` 的屏，找不到就
+   SKIP，不写死「小米屏」。两者入口有 `if __name__` 保护，`run_tests.sh`
+   的 discover 不会加载，换屏后要手动跑：
 
 ```bash
 python3 tests/verify_stack_portrait_real.py
 python3 tests/verify_portrait_zones_real.py
 ```
-2. **真人鼠标点击仍未闭环**。2026-11-13 这轮走的是托盘命令通道（`snap_quad`）真机排布并读回几何，证明了「按钮背后的逻辑 + 出货路径」是通的；更早一轮用 `btn.invoke()` 验过绑定。**「用户双击桌面快捷方式后亲手点按钮」这一环仍待真人确认**（CGEventPost 合成点击送不到 App，macOS 限制）。
-3. **四窗 2×2 已存在**，叫 `snap_four_quad`（`windows_mac.py:3420`），不是 `snap_four_grid`。带容量预检（`quad_capacity()`）、最小尺寸缓存（`quad_cache.json`）、智能分配（按宽高比重排四角）、排列预演（`quad_predict`）。改四宫格行为前先读这几个函数，别新写一套数学。
-4. **未提交项比上一版多了一层**：`4187716` 这个提交仍在本地 `master`、用户明确选择先不推送；
-   **此外工作区还压着 15 个未提交项**（`power_guard.py` + `tests/test_power_guard.py` +
-   `tests/ui_harness.py` + `tests/test_ui_harness.py` + `run_tests_guarded.py` +
-   8 个界面测试改用夹具的改动 + 本节 §2.8 的看门狗接线）。要推/要 commit 之前先问用户，
-   别自作主张 `git push` 或 `git commit -A`。
-5. **改吸附按钮那一行时先看 §2.7 C**：加按钮很容易再次把行宽顶爆，而 packer 是静默丢控件。加完跑 `tests/test_snap_rows_mapped.py`，它会在最小窗口宽度下逐个查映射。
+3. **真人鼠标点击仍未闭环**：`btn.invoke()` 验过绑定，托盘命令通道验过
+   出货路径，「用户亲手点按钮」这一环仍待真人确认（AppleScript 点
+   `ttk::button` 报 -1728；CGEventPost 可点原生窗口但点不到 Tk 按钮）。
+4. **四窗 2×2 已存在**，叫 `snap_four_quad`（`windows_mac.py`，**别写死行号**，
+   用 `rg -n '^def snap_four_quad'` 查）。带容量预检 `quad_capacity()`、
+   最小尺寸缓存 `quad_cache.json`、智能四角分配、`quad_predict` 预演。
+   改四宫格行为前先读这几个函数，别新写一套数学。
+5. **改吸附按钮那一行时先看 §2.7 C**：加按钮很容易再次把行宽顶爆，而
+   packer 是静默丢控件。加完跑 `tests/test_snap_rows_mapped.py`，它会在最小
+   窗口宽度下逐个查映射。
+6. **不要给 `on_close` 加回模态对话框**：`messagebox.*` 会阻塞 Tk 事件循环，
+   直接复现「程序打不开」。`tests/test_close_does_not_block.py` 守着这条。
+7. **主窗口判定不能用 `name.startswith("多屏管理器")`**：托盘面板同名，
+   会误判成「窗口已在屏上」，于是永远不会接管。用 `·` 后缀 + 宽度 ≥600。
+8. **接管逻辑不要用 `pkill -f`**：实测会连命令行里提到该字符串的调用方
+   shell 一起杀掉（exit 137）。用 `main._our_process_pids()` 的 cwd 判定，
+   并排除自身与父进程。
 
 ## 5. 快速命令
 
@@ -455,9 +498,21 @@ cd "/Users/a1-6/AI Shared/repo/multimon-manager"
 # 跑测试（隔离 TMPDIR，不用停正在运行的 App）
 TD=$(mktemp -d); TMPDIR="$TD" bash run_tests.sh
 
-# 只有要验单例行为本身时才清场（见 §1.1，注意持锁的可能是 Python 子进程）
-pkill -9 -f "多屏管理器"; sleep 1
+# 只有要验单例行为本身时才清场（见 §1.1）。
+# 不要用 pkill -f "多屏管理器"：主进程命令行只有 `Python main.py`，匹配不到。
+# 用项目自带的归属判定（按 cwd + 包路径，不会误伤别的项目/别的 shell）：
+python3 -c "import main, os, signal; [os.kill(p, signal.SIGKILL) for p in main._our_process_pids()]"
+sleep 2; lsof $TMPDIR/multimon_manager.lock    # 必须为空
+
+# 看当前有哪些本项目实例（只读）
+python3 -c "import main; print(main._our_process_pids())"
+
+# 看单例锁持有者（退出码非空就是还占着）
 lsof $TMPDIR/multimon_manager.lock
+
+# 唤醒已隐藏的窗口（等价于托盘「打开」/ 二次启动发的命令）
+python3 -c "import cmd_channel; cmd_channel.send('open')"
+cat $TMPDIR/multimon-manager.open.ack
 
 # 重新打包 + 启动
 python3 build.py && open ~/Desktop/多屏管理器
