@@ -163,5 +163,149 @@ class TestThreeStackWrites(unittest.TestCase):
         self.assertEqual(rects[2][1] + rects[2][3], -1066 + 2048)
 
 
+@unittest.skipIf(sys.platform != "darwin",
+                 "本类驱动 windows_mac.snap_three_stack 的真实代码路径，"
+                 "依赖 macOS 的标题栏钳制前提；Windows 侧另有实现。")
+class TestThreeStackLearnsClamp(unittest.TestCase):
+    """冷缓存下被 App 最小尺寸顶大时，snap_three_stack 必须自愈。
+
+    真机日志（2026-11-28 21:18，Mi 竖屏 work 1512x2048）：底部 zenclean 请求
+    h=672，被系统顶到 752，读回「已达可达边界 偏差=80」，于是末段压出工作区
+    底边约 80px（用户看到的「竖排不准」）。根因不是几何算法错——_three_stack_heights
+    拿到 752 这个下限就能排出 [633,632,752] 的无缝布局——而是 snap_three_stack
+    从不把这次实测到的下限记回 _QUAD_MIN_CACHE，也不按新下限重排：四宫格排完会
+    读回实测并自愈（_quad_min_remember + 二趟），三栏却不会。结果同样的 80px
+    偏差每次竖排都会复现，直到用户手动点「测最小尺寸」。
+
+    这里用假几何复刻「App 把 bot 顶到 752」，断言三栏排完应当：
+      ① 实测到的 752 下限被记进缓存（下次含四格/容量提示直接有据）；
+      ② 末段最终写进去的格子高度就是它的最小高（不再压出底边）；
+      ③ 三段按实测几何首尾相接、不越过工作区底边。
+    """
+
+    def setUp(self):
+        self._prev_set = wm.set_window_rect
+        self._prev_fresh = wm._fresh_rect
+        self._prev_cg = wm._cg_rect
+        self._prev_list = wm.list_target_windows
+        self._prev_mons = wm.monitors.enum_monitors
+        self._prev_save = wm._quad_cache_save
+        self._prev_pin = getattr(wm, "_pinned_target", None)
+        self._saved_min = dict(wm._QUAD_MIN_CACHE)
+        self._saved_strip = dict(wm._TOP_STRIP_CACHE)
+
+        self.WORK = (1512, -1066, 1152, 2048)   # 竖屏 Mi：底边 = -1066+2048 = 982
+        self.REAL_MIN_H = {"C::c": 752}          # 仅 bot 有最小高约束，复刻真机
+
+        self.writes = []          # 每次写入：(hwnd, rect)
+        self.rect = {}            # 系统「实测」几何（含 App 顶大）
+        self.save_calls = []
+
+        def fake_set(hwnd, x, y, w, h, activate=True, **_k):
+            self.writes.append((hwnd, (x, y, w, h)))
+            real_h = max(int(h), self.REAL_MIN_H.get(hwnd, 0))
+            self.rect[hwnd] = (x, y, w, real_h)
+            return True
+
+        def fake_fresh(hwnd):
+            return self.rect.get(hwnd, (0, 0, 0, 0))
+
+        def fake_cg(hwnd):
+            return self.rect.get(hwnd, (0, 0, 0, 0))
+
+        def fake_list():
+            return [
+                {"hwnd": "A::a", "owner": "A", "name": "a", "pid": 41001,
+                 "x": 0, "y": 0, "w": 600, "h": 400},
+                {"hwnd": "B::b", "owner": "B", "name": "b", "pid": 41002,
+                 "x": 0, "y": 0, "w": 600, "h": 400},
+                {"hwnd": "C::c", "owner": "C", "name": "c", "pid": 41003,
+                 "x": 0, "y": 0, "w": 600, "h": 400},
+            ]
+
+        wm.set_window_rect = fake_set
+        wm._fresh_rect = fake_fresh
+        wm._cg_rect = fake_cg
+        wm.list_target_windows = fake_list
+        wm.monitors.enum_monitors = lambda force=False: [
+            Mon("Mi", *self.WORK[:2], self.WORK[2], self.WORK[3], *self.WORK)]
+        wm._quad_cache_save = lambda: self.save_calls.append(1)
+        wm._pinned_target = None
+        wm._QUAD_MIN_CACHE.clear()
+        wm._TOP_STRIP_CACHE.clear()
+
+    def tearDown(self):
+        wm.set_window_rect = self._prev_set
+        wm._fresh_rect = self._prev_fresh
+        wm._cg_rect = self._prev_cg
+        wm.list_target_windows = self._prev_list
+        wm.monitors.enum_monitors = self._prev_mons
+        wm._quad_cache_save = self._prev_save
+        wm._pinned_target = self._prev_pin
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MIN_CACHE.update(self._saved_min)
+        wm._TOP_STRIP_CACHE.clear()
+        wm._TOP_STRIP_CACHE.update(self._saved_strip)
+
+    def _last_band(self, hwnd):
+        for h, r in reversed(self.writes):
+            if h == hwnd:
+                return r
+        return None
+
+    def test_bot_clamp_is_learned_into_cache(self):
+        """实测到的最小高必须记回 _QUAD_MIN_CACHE，供后续复用。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertIn("C::c", wm._QUAD_MIN_CACHE,
+                      "三栏应把被顶大的 752 记进缓存（与四宫格自愈一致）")
+        self.assertGreaterEqual(wm._QUAD_MIN_CACHE["C::c"][1], self.REAL_MIN_H["C::c"])
+
+    def test_bottom_band_honours_clamped_min(self):
+        """末段最终写入的格子高度应等于它的最小高，而不是被理想等分的 672。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        bot_band = self._last_band("C::c")
+        self.assertIsNotNone(bot_band)
+        self.assertEqual(bot_band[3], self.REAL_MIN_H["C::c"],
+                         "末段应按实测最小高留位，避免被顶大后压出底边")
+
+    def test_no_overflow_past_work_bottom(self):
+        """按实测几何：三段首尾相接，末段不越过工作区底边（982）。"""
+        wl, wt, ww, wh = self.WORK
+        bottom = wt + wh
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        # 取每扇窗最终实测几何，按其在排列顺序（上/中/下）排
+        seq = [self.rect[h] for h in ("A::a", "B::b", "C::c")]
+        for r in seq:
+            self.assertLessEqual(r[1] + r[3], bottom + 8,
+                                 f"窗口 {r} 越过工作区底边 {bottom}")
+        # 相邻段不重叠（下一段起点 >= 上一段底边，容 8px 取整误差）
+        self.assertGreaterEqual(seq[1][1], seq[0][1] + seq[0][3] - 8)
+        self.assertGreaterEqual(seq[2][1], seq[1][1] + seq[1][3] - 8)
+
+    def test_learned_min_is_persisted(self):
+        """学到最小尺寸后必须落盘，跨会话生效（quad_cache.json）。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertGreaterEqual(len(self.save_calls), 1,
+                                "学到新的最小尺寸后应调用 _quad_cache_save 落盘")
+
+    def test_warm_cache_lands_in_one_pass_without_overflow(self):
+        """缓存已含 752 时，一趟到位：bot=752、三段不越过底边。"""
+        wm._quad_min_remember("C::c", (400, 752))
+        self.writes.clear()
+        self.rect.clear()
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        wl, wt, ww, wh = self.WORK
+        bottom = wt + wh
+        # 末段最终格子 = 752，且实测底边贴合工作区底
+        bot_band = self._last_band("C::c")
+        self.assertEqual(bot_band[3], 752)
+        self.assertLessEqual(self.rect["C::c"][1] + self.rect["C::c"][3], bottom + 8)
+
+
 if __name__ == "__main__":
     unittest.main()

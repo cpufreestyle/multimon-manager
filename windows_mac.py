@@ -1414,6 +1414,10 @@ def set_window_rect(hwnd, x, y, w, h, activate=True):
 # （窗口太矮用户根本没法用，宁可轻微重叠也不能把格子缩成一条缝）
 _TOP_PUSH_MIN_H = 120
 
+# 三栏里判断「某段被 App 最小尺寸顶大」的容差：读回高度比格子高出这么多，
+# 才认为不是取整/动画抖动而是真的撞到了下限，值得记进缓存并按下限重排。
+_THREE_STACK_CLAMP_TOL = 8
+
 
 def place_tile(hwnd, x, y, w, h, activate=False, pre_cg=None):
     """把窗口摆进一块格子，并补偿系统对顶边的下压。
@@ -1853,9 +1857,18 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
     # 标题栏被盖 → 用户觉得「这扇窗拖不动」）。条带按屏缓存，首次靠实测学习。
     key = _top_strip_key(mon)
     strip = max(0, int(_TOP_STRIP_CACHE.get(key, 0)))
-    # 两趟：第一趟若发现顶段实际起点比预期低（学到新的条带），按新条带重分一次。
-    # 第二趟起条带已缓存，后续排列一次到位。
-    for _attempt in range(2):
+    # 学习循环：每趟先按当前 strip/mins 排一遍，再读回实测：
+    #   ① 顶段实际起点比 work_top 低 → 菜单栏占住的顶边条带，扣掉后重分剩余；
+    #   ② 某段读回比它的格子更高 → App 最小尺寸把窗口顶大，记下这个下限，
+    #      下一趟 _three_stack_heights 会按 balanced_band_lengths 给它留够位置，
+    #      不再顶大后压出工作区底边（真机 zenclean 752 顶大末段、压出 80px 即此）。
+    # 学到任一约束就带上新值重排，最多学 3 轮后强制收尾，最后一趟必按最新
+    # strip/mins 写到位。热缓存（条带已缓存 + 最小高已知）下第一趟即不变 →
+    # 仍只写 3 次，与原实现一致。四宫格早已这样自愈（_quad_min_remember + 二趟），
+    # 三栏此前只学条带、不学最小尺寸，导致被顶大的末段每次都压出底边。
+    learned_min = False
+    rounds = 0
+    while True:
         avail = max(1, wh - strip)
         heights = _three_stack_heights(avail, mins)
         y = wt + strip
@@ -1866,17 +1879,44 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
             else:
                 set_window_rect(hwnd, wl, y, ww, h, activate=False)
             y += h
+        if rounds >= 3:
+            break
+        changed = False
         got_top = _fresh_rect(top_hwnd)
-        if not got_top or got_top == (0, 0, 0, 0):
+        valid_top = bool(got_top) and got_top != (0, 0, 0, 0)
+        # ① 顶边条带学习（只接受合理下压量：窗口没写动时读回的是旧位置，
+        #    不能拿它当条带，否则会把未生效的写入误当成菜单栏高度）。
+        if valid_top:
+            learned = int(got_top[1]) - int(wt)
+            if (strip < learned <= 120
+                    and abs(int(got_top[3]) - int(heights[0])) <= 8):
+                strip = learned
+                _TOP_STRIP_CACHE[key] = strip
+                changed = True
+                logger.info("三栏：顶边不可达 %dpx（菜单栏），按剩余高度重排", strip)
+        # ② 最小尺寸钳制学习：读回比格子更高 → App 把窗口顶大了，记回缓存，
+        #    留给下一趟按下限重排（与四宫格 _quad_min_remember 同源）。
+        for i, hwnd in enumerate((top_hwnd, mid_hwnd, bot_hwnd)):
+            if i == 0:
+                act = got_top if valid_top else None
+            else:
+                act = _fresh_rect(hwnd)
+            if not act or act == (0, 0, 0, 0):
+                continue
+            real_h = int(act[3])
+            if (real_h > int(heights[i]) + _THREE_STACK_CLAMP_TOL
+                    and real_h > mins[i] and 0 < real_h <= avail):
+                mins[i] = real_h
+                _quad_min_remember(hwnd, (int(act[2]), real_h))
+                learned_min = True
+                changed = True
+                logger.info("三栏：%s 最小高 %dpx 顶大（格子仅 %dpx），按下限重排",
+                            hwnd.split("::")[0], real_h, int(heights[i]))
+        if not changed:
             break
-        learned = int(got_top[1]) - int(wt)
-        # 只接受「合理的下压量」：窗口没写动时读回的是旧位置，不能拿它当条带。
-        if (learned <= strip or learned > 120
-                or abs(int(got_top[3]) - int(heights[0])) > 8):
-            break
-        strip = learned
-        _TOP_STRIP_CACHE[key] = strip
-        logger.info("三栏：顶边不可达 %dpx（菜单栏），按剩余高度重排", strip)
+        rounds += 1
+    if learned_min:
+        _quad_cache_save()
     _osa('tell application "' + top_w['owner'] + '" to activate')
     logger.info("三栏排列完成: 上=%s 中=%s 下=%s（屏幕 %s）", top_hwnd, mid_hwnd,
                 bot_hwnd, mon.device_name)
