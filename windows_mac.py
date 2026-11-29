@@ -31,6 +31,7 @@ from monitors_mac import CGRect
 import quad_plan
 import grid_plan
 import screen_math
+import fill_plan
 
 logger = logging.getLogger(__name__)
 
@@ -2367,226 +2368,97 @@ def fill_all_monitors(hwnds=None, use_pinned=True, mode="max",
     2. 智能避让竖屏：当 filter_portrait=True 时，横向宽窗绝不主动发往竖屏；
        若竖屏无可容纳的纵向窗口，则跳过竖屏保护其显示；
     3. assignments 字典：允许手动指定每块屏的窗口（支持单窗或4窗列表）。
+
+    分配决策（槽位、竖屏避让、auto 解析）在 fill_plan —— 纯逻辑、与 Windows
+    版共用同一套，保证两个平台算出来一致；这里只负责「把窗口摆到槽位上」。
     """
     ms = monitors.enum_monitors()
     if not ms:
         return 0
 
-    if assignments is not None:
-        done = 0
-        all_monitors = list(ms)
+    def _auto_pool():
+        """自动模式的候选窗口池。"""
         if hwnds is None:
             try:
                 ws = list_target_windows(use_pinned=use_pinned)
             except TypeError:
                 ws = list_target_windows()
-            auto_pool = [w["hwnd"] for w in ws] if ws else []
-        else:
-            auto_pool = list(hwnds)
+            return [w["hwnd"] for w in ws] if ws else []
+        return list(hwnds)
 
-        explicit_hwnds = set()
-        for t in assignments.values():
-            if isinstance(t, (list, tuple)):
-                for item in t:
-                    if item and item not in ("auto", "none", "", None):
-                        explicit_hwnds.add(item)
-            elif t and t not in ("auto", "none", "", None):
-                explicit_hwnds.add(t)
-        auto_pool = [h for h in auto_pool if h not in explicit_hwnds]
+    if assignments is not None:
+        done = 0
+        all_monitors = list(ms)
+        pool = _auto_pool()
+        # 手动点名的窗口不再参与 auto 分配
+        named = fill_plan.explicit_hwnds(assignments)
+        pool = [h for h in pool if h not in named]
 
-        for m_idx, target in assignments.items():
-            try:
-                m_idx = int(m_idx)
-            except (ValueError, TypeError):
-                continue
-            if not (0 <= m_idx < len(all_monitors)):
-                continue
-            mon = all_monitors[m_idx]
-            wl = getattr(mon, "work_left", mon.left)
-            wt = getattr(mon, "work_top", mon.top)
-            ww = getattr(mon, "work_width", mon.width)
-            wh = getattr(mon, "work_height", mon.height)
-            is_portrait = (mon.height > mon.width) or (wh > ww)
-
-            if mode in ("four_quad", "4quad", "quad4", "2x2", "2×2"):
-                target_list = list(target) if isinstance(target, (list, tuple)) else [target]
-                resolved_list = []
-                for item in target_list[:4]:
-                    if item == "auto":
-                        cand = None
-                        for c in auto_pool:
-                            if not (filter_portrait and is_portrait and not is_window_portrait_suitable(c, mon)):
-                                cand = c
-                                break
-                        if cand:
-                            auto_pool.remove(cand)
-                            resolved_list.append(cand)
-                    elif item and item != "none":
-                        resolved_list.append(item)
-
-                w_left = ww // 2
-                w_right = ww - w_left
-                h_top = wh // 2
-                h_bottom = wh - h_top
-                slots = [
-                    (wl, wt, w_left, h_top),
-                    (wl + w_left, wt, w_right, h_top),
-                    (wl, wt + h_top, w_left, h_bottom),
-                    (wl + w_left, wt + h_top, w_right, h_bottom),
-                ]
-                for h, (sx, sy, sw, sh) in zip(resolved_list[:4], slots):
-                    if filter_portrait and is_portrait and not is_window_portrait_suitable(h, mon):
+        for mon, resolved in fill_plan.plan_manual(
+                all_monitors, assignments, pool, is_window_portrait_suitable,
+                mode, filter_portrait):
+            portrait = fill_plan.is_portrait(mon)
+            if fill_plan.is_four_quad_mode(mode):
+                slots = fill_plan.quad_slots(mon)
+                for h, slot in zip(resolved[:4], slots):
+                    if (filter_portrait and portrait
+                            and not is_window_portrait_suitable(h, mon)):
                         logger.info("跨屏铺满(手动)：跳过不适合竖屏的窗口 %s", h)
                         continue
                     try:
-                        set_window_rect(h, sx, sy, sw, sh, activate=False)
+                        set_window_rect(h, slot[0], slot[1], slot[2], slot[3],
+                                        activate=False)
                         done += 1
                     except Exception:
-                        logger.warning("手动四宫格铺满失败: hwnd=%s", h, exc_info=True)
+                        logger.warning("手动四宫格铺满失败: hwnd=%s", h,
+                                       exc_info=True)
             else:
-                h = target[0] if isinstance(target, (list, tuple)) and target else target
-                if h == "auto":
-                    cand = None
-                    for c in auto_pool:
-                        if not (filter_portrait and is_portrait and not is_window_portrait_suitable(c, mon)):
-                            cand = c
-                            break
-                    h = cand
-                    if h:
-                        auto_pool.remove(h)
-                if not h or h == "none":
-                    continue
-                if filter_portrait and is_portrait and not is_window_portrait_suitable(h, mon):
+                h = resolved[0]
+                if (filter_portrait and portrait
+                        and not is_window_portrait_suitable(h, mon)):
                     logger.info("跨屏铺满(手动)：跳过不适合竖屏的窗口 %s", h)
                     continue
-                try:
-                    if mode == "quad":
-                        set_window_rect(h, wl, wt, ww // 2, wh // 2, activate=False)
-                    else:
-                        set_window_rect(h, wl, wt, ww, wh, activate=False)
-                    done += 1
-                except Exception:
-                    logger.warning("手动跨屏铺满失败: hwnd=%s 屏=%s", h, mon.device_name,
-                                   exc_info=True)
-        return done
-
-    if monitor_indices is not None:
-        picked = []
-        for i in monitor_indices:
-            try:
-                idx = int(i)
-                if 0 <= idx < len(ms) and idx not in picked:
-                    picked.append(idx)
-            except (ValueError, TypeError):
-                continue
-        ms = [ms[i] for i in picked]
-        if not ms:
-            logger.warning("没有可铺的目标屏")
-            return 0
-
-    if hwnds is None:
-        try:
-            wins = list_target_windows(use_pinned=use_pinned)
-        except TypeError:
-            wins = list_target_windows()
-        hwnds = [w["hwnd"] for w in wins] if wins else []
-    else:
-        hwnds = list(hwnds)
-
-    if not hwnds:
-        logger.warning("没有可用于跨屏铺满的窗口")
-        return 0
-
-    done = 0
-    rem_hwnds = list(hwnds)
-
-    if mode in ("four_quad", "4quad", "quad4", "2x2", "2×2"):
-        for mon in ms:
-            wl = getattr(mon, "work_left", mon.left)
-            wt = getattr(mon, "work_top", mon.top)
-            ww = getattr(mon, "work_width", mon.width)
-            wh = getattr(mon, "work_height", mon.height)
-            is_portrait = (mon.height > mon.width) or (wh > ww)
-
-            if is_portrait and filter_portrait:
-                suitable = [h for h in rem_hwnds if is_window_portrait_suitable(h, mon)]
-                if len(suitable) < 2:
-                    logger.info("跨屏铺满(四宫格)：跳过竖屏 %s，缺少适合竖屏的窗口", mon.device_name)
-                    continue
-                picked_for_mon = suitable[:4]
-            else:
-                picked_for_mon = rem_hwnds[:4]
-
-            if not picked_for_mon:
-                continue
-
-            for h in picked_for_mon:
-                if h in rem_hwnds:
-                    rem_hwnds.remove(h)
-
-            w_left = ww // 2
-            w_right = ww - w_left
-            h_top = wh // 2
-            h_bottom = wh - h_top
-            slots = [
-                (wl, wt, w_left, h_top),
-                (wl + w_left, wt, w_right, h_top),
-                (wl, wt + h_top, w_left, h_bottom),
-                (wl + w_left, wt + h_top, w_right, h_bottom),
-            ]
-            for h, (sx, sy, sw, sh) in zip(picked_for_mon, slots):
+                sx, sy, sw, sh = fill_plan.single_slot(mon, mode)
                 try:
                     set_window_rect(h, sx, sy, sw, sh, activate=False)
                     done += 1
                 except Exception:
-                    logger.warning("跨屏铺满(四宫格)失败: hwnd=%s 屏=%s", h, mon.device_name,
-                                   exc_info=True)
+                    logger.warning("手动跨屏铺满失败: hwnd=%s 屏=%s", h,
+                                   mon.device_name, exc_info=True)
+        return done
+
+    if monitor_indices is not None:
+        ms = fill_plan.pick_monitors(ms, monitor_indices)
+        if not ms:
+            logger.warning("没有可铺的目标屏")
+            return 0
+
+    pool = _auto_pool()
+    if not pool:
+        logger.warning("没有可用于跨屏铺满的窗口")
+        return 0
+
+    done = 0
+    if fill_plan.is_four_quad_mode(mode):
+        for mon, picked in fill_plan.plan_four_quad(
+                ms, pool, is_window_portrait_suitable, filter_portrait):
+            slots = fill_plan.quad_slots(mon)
+            for h, slot in zip(picked, slots):
+                try:
+                    set_window_rect(h, slot[0], slot[1], slot[2], slot[3],
+                                    activate=False)
+                    done += 1
+                except Exception:
+                    logger.warning("跨屏铺满(四宫格)失败: hwnd=%s 屏=%s", h,
+                                   mon.device_name, exc_info=True)
         logger.info("跨屏铺满(四宫格)完成: %d 个窗口 -> %d 块屏", done, len(ms))
         return done
 
-    matched_pairs = []
-    if filter_portrait:
-        has_portrait_later = any((m.height > m.width) or (getattr(m, "work_height", m.height) > getattr(m, "work_width", m.width)) for m in ms)
-        for mon in ms:
-            if not rem_hwnds:
-                break
-            is_portrait = (mon.height > mon.width) or (getattr(mon, "work_height", mon.height) > getattr(mon, "work_width", mon.width))
-            if is_portrait:
-                target_h = None
-                for candidate in rem_hwnds:
-                    if is_window_portrait_suitable(candidate, mon):
-                        target_h = candidate
-                        break
-                if target_h:
-                    rem_hwnds.remove(target_h)
-                    matched_pairs.append((target_h, mon))
-                else:
-                    logger.info("跨屏铺满：跳过竖屏 %s，无适合竖屏的纵向窗口", mon.device_name)
-            else:
-                chosen = None
-                if has_portrait_later:
-                    for candidate in rem_hwnds:
-                        if not is_window_portrait_suitable(candidate, None):
-                            chosen = candidate
-                            break
-                if not chosen:
-                    chosen = rem_hwnds[0]
-                rem_hwnds.remove(chosen)
-                matched_pairs.append((chosen, mon))
-    else:
-        for hwnd, mon in zip(rem_hwnds, ms):
-            matched_pairs.append((hwnd, mon))
-
-    for hwnd, mon in matched_pairs:
-        wl = getattr(mon, "work_left", mon.left)
-        wt = getattr(mon, "work_top", mon.top)
-        ww = getattr(mon, "work_width", mon.width)
-        wh = getattr(mon, "work_height", mon.height)
+    for hwnd, mon in fill_plan.plan_single(
+            ms, pool, is_window_portrait_suitable, filter_portrait):
+        sx, sy, sw, sh = fill_plan.single_slot(mon, mode)
         try:
-            if mode == "quad":
-                set_window_rect(hwnd, wl, wt, ww // 2, wh // 2, activate=False)
-            else:
-                set_window_rect(hwnd, wl, wt, ww, wh, activate=False)
+            set_window_rect(hwnd, sx, sy, sw, sh, activate=False)
             done += 1
         except Exception:  # noqa: BLE001
             logger.warning("跨屏铺满失败: hwnd=%s 屏=%s", hwnd, mon.device_name,
