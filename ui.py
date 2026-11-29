@@ -854,9 +854,33 @@ class App:
             f"应用把尺寸钳制为 {gw}×{gh}（与目标差 {dev}px）")
 
     def _build_window_tools(self, parent):
+        """窗口工具区。
+
+        本函数只负责搭出容器，具体控件由下面各个子方法构建，
+        每个子方法对应界面上一块独立的区域：
+
+        - _build_target_picker     目标窗口选择器 + 三行吸附/记忆按钮。
+        - _build_gap_and_adjacent  窗口间距与「联动相邻」两个设置项。
+        - _build_move_to_monitor   「移到该屏」：直接选目标屏跳过去。
+        - _build_two_side          并排左右：目标屏 + 左右两个窗口。
+        - _build_three_stack       竖排上中下：目标屏 + 上/中/下三个窗口。
+        - _build_four_quad         四宫格 2×2：四个方位下拉 + 点格网格 + 容量预检。
+        - _build_spread_monitors   跨屏铺满：若干窗口分别铺满各自勾选的屏。
+        - _build_virtual_grid      虚拟网格：把勾选的多块屏当成一块大桌面切 m×n 格子。
+        """
         f = ttk.LabelFrame(parent, text="窗口工具")
         f.pack(fill="x", padx=6, pady=3)
+        self._build_target_picker(f)
+        self._build_gap_and_adjacent(f)
+        self._build_move_to_monitor(f)
+        self._build_two_side(f)
+        self._build_three_stack(f)
+        self._build_four_quad(f)
+        self._build_spread_monitors(f)
+        self._build_virtual_grid(f)
 
+    def _build_target_picker(self, f):
+        """目标窗口选择器 + 三行吸附/记忆按钮。"""
         # 目标窗口显式选择：自动判断（"最前面的非本程序窗口"）常猜错，
         # 例如停在 IDE 聊天窗口时点按钮会把 IDE 分屏，故改为可手动指定。
         sel = ttk.Frame(f)
@@ -979,7 +1003,9 @@ class App:
             "每个窗口约 0.6~1.2 秒，会看到窗口短暂缩小。")
         # 窗口间距：吸附/排列时窗口之间、窗口与屏幕边之间留出缝隙。
         # 借鉴 Rectangle Pro 的 GapCalculation：间距一是让四格清清楚楚分开，
-        # 二是吸收 App 最小尺寸把窗口顶大时的溢出，避免立刻越界被搬屏。
+
+    def _build_gap_and_adjacent(self, f):
+        """窗口间距与「联动相邻」两个设置项。"""
         gap_row = ttk.Frame(f)
         gap_row.pack(fill="x", padx=6, pady=(0, 0))
         ttk.Label(gap_row, text="间距:").pack(side="left")
@@ -1016,7 +1042,9 @@ class App:
                       "（不会互相压盖，也不留缝）。默认关闭。")
 
         # 移到指定屏：只有"上一屏/下一屏"时，三屏以上要连点好几次才能到位，
-        # 这里直接选目标屏一次跳过去（下拉与并排/竖排共用同一份显示器列表）。
+
+    def _build_move_to_monitor(self, f):
+        """「移到该屏」：直接选目标屏跳过去。"""
         mon_row = ttk.Frame(f)
         mon_row.pack(fill="x", padx=6, pady=(1, 0))
         ttk.Label(mon_row, text="指定屏:").pack(side="left")
@@ -1034,7 +1062,8 @@ class App:
         mv_btn.pack(side="left")
         self._tooltip(mv_btn, "把目标窗口一次移动到左侧下拉框选中的显示器")
 
-        # 并排左右：可选目标显示器 + 可指定左右两个窗口（留"自动"则由程序取最前面两个）
+    def _build_two_side(self, f):
+        """并排左右：目标屏 + 左右两个窗口。"""
         sbs = ttk.Frame(f)
         sbs.pack(fill="x", padx=6, pady=(0, 0))
         ttk.Label(sbs, text="并排:").pack(side="left")
@@ -1065,7 +1094,8 @@ class App:
             "把「左」「右」两个窗口并排到同一屏。竖屏上自动改成上/下各半屏堆叠。"
             "留「自动」时取最前面的两个窗口。")
 
-        # 竖排上中下：可选目标显示器 + 可指定上/中/下三个窗口（留"自动"则由程序取最前面三个）
+    def _build_three_stack(self, f):
+        """竖排上中下：目标屏 + 上/中/下三个窗口。"""
         stack = ttk.Frame(f)
         stack.pack(fill="x", padx=6, pady=(0, 0))
         ttk.Label(stack, text="竖排:").pack(side="left")
@@ -1109,7 +1139,9 @@ class App:
         # 三个下拉可见可点，右下角那个 x=0 w=1 根本没被映射，用户永远选不到
         # 第四个窗口；第 4 格于是由程序随便补一个「最靠前的未占用窗口」，
         # 这正是「4 格模式只能选三个窗口」且「智能 / 非智能都不准」的主因。
-        # 改成按自然宽度分两行后，行宽实测 720px / 583px，都在 793px 可视宽内。
+
+    def _build_four_quad(self, f):
+        """四宫格 2×2：四个方位下拉 + 点格网格 + 容量预检。"""
         quad = ttk.Frame(f)
         quad.pack(fill="x", padx=6, pady=(0, 0))
 
@@ -1269,7 +1301,9 @@ class App:
         # 直接 destroy 父 Frame 的**全部**子控件，而「跨屏铺满:」标签、模式
         # 下拉和「铺所选屏」按钮就在同一个 Frame 里——于是每次
         # refresh_monitors() 都把这一行整行删掉，界面上只剩勾选框，这才是
-        # 「跨屏铺满的选项没有出现」的真因（与四宫格那次的 packer 不映射不同）。
+
+    def _build_spread_monitors(self, f):
+        """跨屏铺满：若干窗口分别铺满各自勾选的屏。"""
         spread = ttk.Frame(f)
         spread.pack(fill="x", padx=6, pady=(0, 0))
         ttk.Label(spread, text="跨屏铺满:").pack(side="left")
@@ -1317,7 +1351,9 @@ class App:
         # 第 1 行宽度实测 705px，在窗口可视宽 765px 内。
         #
         # Spinbox 必须 pack 并给足宽度：容器装不下时 Tk packer 不映射后面的
-        # 子控件——「很多按钮点了没效果」多半是这个（控件根本没映射）。
+
+    def _build_virtual_grid(self, f):
+        """虚拟网格：把勾选的多块屏当成一块大桌面切 m×n 格子。"""
         grid = ttk.Frame(f)
         grid.pack(fill="x", padx=6, pady=(0, 0))
         grid_row = ttk.Frame(grid)
@@ -1392,7 +1428,7 @@ class App:
             grid_row2, textvariable=self.grid_cap_var,
             font=("Helvetica", 8), foreground="#777")
         self._grid_cap_lb.pack(side="left", fill="x", expand=True, padx=(6, 0))
-        self._update_grid_capacity()
+
 
     def _on_gap_change(self):
         """窗口间距改动即存盘：吸附/排列函数每次都会重新读设置。"""

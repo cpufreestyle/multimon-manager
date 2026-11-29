@@ -21,6 +21,8 @@ dist/
 
 # 调试/临时产物
 *.txt
+# 例外：界面控件树的基线快照必须入库，否则别人拉代码后该回归测试会跳过
+!tests/ui_window_tools_baseline.txt
 _out_*
 
 # macOS

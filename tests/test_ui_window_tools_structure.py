@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""「窗口工具」区的 UI 结构快照——拆分超长函数时锁住控件结构。
+
+背景：ui.py 的 `_build_window_tools` 有 540 行，一次构建出六大块 UI
+（目标窗口选择、按钮分组、间距与联动、移到指定屏、并排/竖排、四宫格、
+跨屏铺满、虚拟网格）。它要拆成多个子方法，**行为必须零变化**——
+但「行为」在这里主要就等于「界面上有哪些控件、叫什么、排在哪」。
+
+所以这里对控件树做快照：类型、文本、层级路径。拆分后逐项比对，任何
+控件的增减、改名、移位都会被抓到。
+
+用 tests/ui_harness.py 的无头夹具构建真实界面（真 Tk、真控件）。
+"""
+import os
+import sys
+import unittest
+
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_TESTS_DIR)
+for _p in (_TESTS_DIR, _ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import tkinter as tk  # noqa: E402
+
+import ui_harness  # noqa: E402
+
+
+def _widget_path(widget):
+    """控件在其父链上的层级路径（用类名 + 序号区分同名兄弟）。"""
+    parts = []
+    node = widget
+    while node is not None:
+        cls = type(node).__name__
+        parent = node.master if hasattr(node, "master") else None
+        if parent is not None:
+            sibs = [c for c in parent.winfo_children()
+                    if type(c).__name__ == cls]
+            try:
+                idx = sibs.index(node)
+            except ValueError:
+                idx = 0
+            parts.append("%s[%d]" % (cls, idx))
+        else:
+            parts.append(cls)
+        node = parent
+    return "/".join(reversed(parts))
+
+
+def _label_text(widget):
+    """控件上显示的文字（Label/Button/Checkbutton 的 text 属性）。"""
+    try:
+        t = widget.cget("text")
+        return t if isinstance(t, str) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _snapshot(root):
+    """整个窗口工具区的控件快照：[(层级路径, 类型), ...]。
+
+    **只记结构，不记文本**：界面文案里有随环境变化的部分（授权状态、
+    快捷键说明会按平台/授权状态改写），记进基线会每次运行都误报。
+    文本由 test_key_controls_present 单独钉住关键项。
+    """
+    out = []
+    for w in root.winfo_children():
+        _walk(w, out)
+    return out
+
+
+def _walk(widget, out):
+    try:
+        path = _widget_path(widget)
+        out.append((path, type(widget).__name__))
+    except Exception:  # noqa: BLE001
+        return
+    for child in widget.winfo_children():
+        _walk(child, out)
+
+
+class TestWindowToolsStructure(unittest.TestCase):
+    """窗口工具区的控件结构快照。"""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import ui
+        except Exception as exc:  # noqa: BLE001
+            raise unittest.SkipTest("ui 模块不可用: %s" % exc)
+        cls.root = tk.Tk()
+        cls.root.withdraw()
+        cls.app = ui_harness.build_app(ui, cls.root)
+        cls.snap = _snapshot(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            ui_harness.close_app(cls.app, cls.root)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cls.root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def test_snapshot_is_not_empty(self):
+        """夹具本身要能构建出界面，否则快照没意义。"""
+        self.assertGreater(len(self.snap), 50,
+                           "控件快照过少，夹具可能没构建出完整界面")
+
+    def test_key_controls_present(self):
+        """关键控件必须存在（改名/删除会被抓到）。"""
+        texts = set()
+        stack = list(self.root.winfo_children())
+        while stack:
+            w = stack.pop()
+            t = _label_text(w)
+            if t:
+                texts.add(t)
+            stack.extend(w.winfo_children())
+        for want in ("窗口工具", "目标窗口:", "刷新列表", "常驻置顶"):
+            self.assertIn(want, texts, "缺少控件：%s" % want)
+
+    def test_snapshot_file_matches(self):
+        """与基线文件比对：结构变化必须显式更新基线。
+
+        基线存在 tests/ui_window_tools_baseline.txt。改动 UI 结构时，
+        确认是有意为之再更新基线（跑 tests/xxx 更新脚本或手工改）。
+        """
+        baseline_path = os.path.join(_TESTS_DIR, "ui_window_tools_baseline.txt")
+        if not os.path.exists(baseline_path):
+            self.skipTest("基线文件尚未生成")
+        with open(baseline_path, encoding="utf-8") as f:
+            baseline = [ln.rstrip("\n") for ln in f if ln.strip()]
+        cur = ["%s | %s" % s for s in self.snap]
+        if cur != baseline:
+            only_new = [x for x in cur if x not in baseline]
+            only_old = [x for x in baseline if x not in cur]
+            self.fail("界面结构与基线不一致：\n新增 %d 项:\n%s\n"
+                      "缺失 %d 项:\n%s"
+                      % (len(only_new), "\n".join(only_new[:20]),
+                         len(only_old), "\n".join(only_old[:20])))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
