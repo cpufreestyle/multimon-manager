@@ -7,6 +7,6 @@
   版本号只能在那里再字面量写一遍。`build.py` 打包前会校验二者一致，避免漂移。
 """
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 AUTHOR = "michaelqiu 出品"

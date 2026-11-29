@@ -27,6 +27,33 @@ import tkinter as tk  # noqa: E402
 import ui_harness  # noqa: E402
 
 
+class _FakeMon:
+    """固定一块显示器（当第二块，用来验证「每屏一份」的行数）。"""
+
+    def __init__(self, name, x, y, w, h, primary=False):
+        self.device_name = name
+        self.device_path = name
+        self.left, self.top, self.width, self.height = x, y, w, h
+        self.work_left, self.work_top = x, y
+        self.work_width, self.work_height = w, h
+        self.is_primary = primary
+        self.dpi = 72
+
+
+def _fake_monitors():
+    """两块固定显示器——与真机无关，保证快照在任何硬件上稳定。
+
+    **必须固定**：界面里「跨屏铺满」「虚拟网格」的勾选框是**按屏数动态生成**
+    的（每屏一行），屏数一变控件树就变。直接用真机枚举的话：
+      - 换机器/接拔显示器 → 快照必然失配；
+      - 更糟的是，运行中的 App 实例会让 CoreGraphics 的活跃显示器列表
+        短暂返回 0（本项目已知现象，monitors_mac 有专门兜底），这时界面
+        少建一批控件，测试就会**假失败**——与代码改动无关。
+    """
+    return [_FakeMon("M1", 0, 0, 1920, 1080, primary=True),
+            _FakeMon("M2", 1920, 0, 1152, 2048)]
+
+
 def _widget_path(widget):
     """控件在其父链上的层级路径（用类名 + 序号区分同名兄弟）。"""
     parts = []
@@ -89,9 +116,17 @@ class TestWindowToolsStructure(unittest.TestCase):
             import ui
         except Exception as exc:  # noqa: BLE001
             raise unittest.SkipTest("ui 模块不可用: %s" % exc)
+        # 固定显示器：界面里按屏数动态生成的控件（跨屏铺满/虚拟网格的勾选框）
+        # 必须与真机屏数解耦，否则换机器或 CG 瞬时返回 0 活跃显示器时
+        # 快照会假失败。
+        cls._real_enum = ui.b.enum_monitors
+        ui.b.enum_monitors = lambda force=False: _fake_monitors()
         cls.root = tk.Tk()
         cls.root.withdraw()
-        cls.app = ui_harness.build_app(ui, cls.root)
+        try:
+            cls.app = ui_harness.build_app(ui, cls.root)
+        finally:
+            ui.b.enum_monitors = cls._real_enum
         cls.snap = _snapshot(cls.root)
 
     @classmethod

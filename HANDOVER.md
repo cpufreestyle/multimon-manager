@@ -2,7 +2,7 @@
 
 > 本文件是**当前**交接入口，读完即可接管。
 > 代码根：`/Users/a1-6/AI Shared/repo/multimon-manager/`
-> 版本 0.3.2 · `master` 与 `origin/master` **同步**，HEAD `78e50f8`（以 `git log -1` 为准）
+> 版本 0.3.3 · `master` 与 `origin/master` **同步**，HEAD `3f45712`（以 `git log -1` 为准）
 > 运行形态：`dist/多屏管理器.app`（源码分发：launcher 选一个能 import tkinter 的
 > python 跑 `main.py`；桌面快捷方式 `~/Desktop/多屏管理器`）
 > 上一轮（四格「排完就废」、顶边下压、容量预检、崩溃恢复弹窗）的细节保留在 §2.1–§2.10。
@@ -11,8 +11,8 @@
 
 | 项 | 值 |
 |---|---|
-| 当前 HEAD | `78e50f8`（`master` 与 `origin/master` 同步，工作区干净） |
-| 版本 | 0.3.2 |
+| 当前 HEAD | `3f45712`（`master` 与 `origin/master` 同步，工作区干净） |
+| 版本 | 0.3.3 |
 | 测试基线 | `python@3.14` 全套 **708 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
 | 运行形态 | `dist/多屏管理器.app` —— launcher 选一个真能 `import tkinter` 的 python 跑 `main.py` |
 | 最近三条修复 | ① 关窗不再弹模态框（否则事件循环假死）② 二次启动唤醒已有实例 ③ 僵死实例自动接管 |
