@@ -14,6 +14,43 @@ import windows_mac as wm
 
 AVOID = ("CodeBuddy", "UU远程", "ToDesk", "Chrome", "Safari")
 ORIG_GEO = {}
+# 拦截写入：记下每个窗口最后一次写进去的矩形（实现自己的最终意图）。
+# 期望值必须取自这里——事后用缓存重算会和实现真正写下的目标不一致。
+WRITES = []
+
+
+def _install_write_probe():
+    """包住 set_window_rect / place_tile，记录每次写入的目标矩形。
+
+    place_tile 内部也会调 set_window_rect，所以两层都包：place_tile 那层
+    记的是「补偿后的最终写入」（顶边被系统下压时它会改写一次高度），
+    set_window_rect 那层记的是所有请求。两层都记，取最后一次即可。
+    """
+    real_set = wm.set_window_rect
+    real_place = wm.place_tile
+
+    def probe_set(hwnd, x, y, w, h, activate=True, **kw):
+        WRITES.append((hwnd, (int(x), int(y), int(w), int(h))))
+        return real_set(hwnd, x, y, w, h, activate=activate, **kw)
+
+    def probe_place(hwnd, x, y, w, h, activate=False, **kw):
+        res = real_place(hwnd, x, y, w, h, activate=activate, **kw)
+        # place_tile 返回 (实际 y, 实际高度, 下压像素)——那才是真正写进去的
+        try:
+            ay, ah, _pushed = res
+            WRITES.append((hwnd, (int(x), int(ay), int(w), int(ah))))
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+
+    wm.set_window_rect = probe_set
+    wm.place_tile = probe_place
+    return real_set, real_place
+
+
+def _restore_write_probe(real_set, real_place):
+    wm.set_window_rect = real_set
+    wm.place_tile = real_place
 
 
 def read(hwnd):
@@ -75,24 +112,36 @@ def main():
     except Exception as e:  # noqa: BLE001
         print("探测最小尺寸失败（继续用等分）: %s" % e)
 
-    ok = wm.snap_three_stack(hwnds[0], hwnds[1], hwnds[2],
-                             use_pinned=False, monitor=mi.device_name)
+    # 从这里开始拦截写入：期望值取自「实现最后一趟真正写下的矩形」。
+    WRITES.clear()
+    real_set, real_place = _install_write_probe()
+    try:
+        ok = wm.snap_three_stack(hwnds[0], hwnds[1], hwnds[2],
+                                 use_pinned=False, monitor=mi.device_name)
+    finally:
+        _restore_write_probe(real_set, real_place)
     print("\nsnap_three_stack 返回:", ok)
 
-    # 期望值与实现同源：先量出这条屏的「顶边不可达条带」（菜单栏），再从
-    # 可用高度里扣掉它、按最小高度分配三段。条带是屏级物理常量，用本次实测值
-    # 构造期望不算放水——真正要保证的是「三段首尾相接 + 末段收到屏底」。
+    # 期望值 = 实现**最后一趟实际写入**的矩形。
+    #
+    # 不能事后用缓存重算：实现内部会学三类约束（顶边条带、最小尺寸下限、
+    # 尺寸上限），学完还会重排；重算出来的「期望」与实现真正写下的目标
+    # 可能不是一回事（真机实测：末段有尺寸上限时，实现把格子缩到 260 并
+    # 让位，重算仍按理想等分给出 672 → 报出 672px 的假偏差）。
+    #
+    # 所以改成拦截写入：记下每个窗口最后一次写进去的矩形，那就是实现自己
+    # 的最终意图；「实现有没有做到」由「实测几何 vs 这个意图」来判。
+    written = {}
+    for h, r in WRITES:
+        written[h] = r
+
     mins = [int((wm._QUAD_MIN_CACHE.get(h) or (0, 0))[1] or 0) for h in hwnds]
-    top_got = read(hwnds[0])
-    strip = max(0, int(top_got[1]) - int(wt)) if top_got else 0
-    heights = wm._three_stack_heights(max(1, wh - strip), mins)
-    exp = {
-        "上": (wl, wt + strip, ww, heights[0]),
-        "中": (wl, wt + strip + heights[0], ww, heights[1]),
-        "下": (wl, wt + strip + heights[0] + heights[1], ww, heights[2]),
-    }
-    print("竖屏 %r work=%s  顶边条带=%dpx  三段=%s（下限 %s）"
-          % (mi.device_name, mi.work_rect, strip, heights, mins))
+    maxes = [int((wm._QUAD_MAX_CACHE.get(h) or (0, 0))[1] or 0) for h in hwnds]
+    exp = {}
+    for label, h in zip(("上", "中", "下"), hwnds):
+        exp[label] = written.get(h)
+    print("竖屏 %r work=%s  实现最终写入=%s（下限 %s / 上限 %s）"
+          % (mi.device_name, mi.work_rect, exp, mins, maxes))
 
     print("\n%-11s %-26s %-26s %-20s %s" %
           ("位置", "期望", "实测", "偏差", "判定"))
@@ -100,6 +149,11 @@ def main():
     for label, h in zip(("上", "中", "下"), hwnds):
         got = read(h)
         e = exp[label]
+        if not e:
+            print("%-11s %-26s %-26s %-20s %s" %
+                  ("%s|%s" % (label, h.split("::")[0][:8]), "(未写入)", got,
+                   "", "无数据"))
+            continue
         d = tuple(a - t for a, t in zip(got, e))
         dev = max(abs(v) for v in d)
         print("%-11s %-26s %-26s %-20s %s" %
@@ -124,10 +178,15 @@ def main():
             problems.append("%s 压住 %s %dpx" %
                             (h0.split("::")[0], h1.split("::")[0],
                              g0[1] + g0[3] - g1[1]))
-    # 末段底边必须收在工作区底
+    # 末段底边必须收在工作区底——这是「三段铺满整屏」的硬判据，不能只比
+    # 「实测 == 实现写入的期望」（那只能证明实现做到了自己想做的）。
+    # 有尺寸上限的末段（App 固定尺寸）填不满时，实现会把它贴住屏底，
+    # 底边仍应等于工作区底。
     _hl, el, gl = rows[-1]
-    if gl[1] + gl[3] != el[1] + el[3]:
-        problems.append("末段底边 %d ≠ 期望 %d" % (gl[1] + gl[3], el[1] + el[3]))
+    work_bottom = wt + wh
+    if gl[1] + gl[3] != work_bottom:
+        problems.append("末段底边 %d ≠ 工作区底 %d" %
+                        (gl[1] + gl[3], work_bottom))
     if problems:
         print("FAIL: " + "；".join(problems))
     else:
@@ -135,12 +194,24 @@ def main():
 
     # 还原全部
     print("\n还原:")
+    restore_bad = []
     for h in hwnds:
         wm.set_window_rect(h, *ORIG_GEO[h], activate=False)
         got = read(h)
+        if not got or got == (0, 0, 0, 0):
+            # 读回失败（AX 瞬时不可用 / 窗口刚退出）不能当成「已还原」——
+            # 真机实测 zenclean 还原时读回瞬时失败，误报成偏差 145px。
+            print("  %-40s -> 读回失败，未能确认还原" % h[:40])
+            restore_bad.append(h)
+            continue
         d = max(abs(a - t) for a, t in zip(got, ORIG_GEO[h]))
         print("  %-40s -> %s  偏差=%d %s" %
-              (h[:40], got, d, "OK" if d <= 3 else ""))
+              (h[:40], got, d, "OK" if d <= 3 else "未还原"))
+        if d > 3:
+            restore_bad.append(h)
+    if restore_bad:
+        print("警告：%d 个窗口未能确认还原（%s）" %
+              (len(restore_bad), "、".join(x[:20] for x in restore_bad)))
 
 
 if __name__ == "__main__":
