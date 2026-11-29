@@ -42,7 +42,7 @@ def _win(hwnd, x=0, y=0, w=100, h=100):
             "pid": 99}
 
 
-def _run(wins, mons, **kw):
+def _run(wins, mons, _mod=None, **kw):
     """把窗口查找 / 显示器枚举替换成假的，返回 (ok, placed)。
 
     readback: {hwnd: 读回矩形}，用于模拟「系统/App 钳制」——写入目标值后
@@ -64,6 +64,9 @@ def _run(wins, mons, **kw):
     尺寸（真机 ChatGPT 实测 `set size` 返回成功但读回原尺寸），排布前必须
     先退出全屏，否则会被误报成「尺寸被应用锁定」。
     """
+    # _mod 用于差分测试：同一套夹具跑「重构前/重构后」两个模块实现，
+    # 比对摆放结果是否一致。默认跑生产模块 windows_mac。
+    mod = _mod if _mod is not None else wm
     # 每例都拿一份窗口副本：fake 写入会把新几何写回窗口 dict（CG 枚举要跟着
     # 变，否则「写入无效」的判据全落空），共用 WINS 会把上一例的几何带给下一例
     wins = [dict(w) for w in wins]
@@ -78,17 +81,17 @@ def _run(wins, mons, **kw):
     # 尺寸缓存是模块级全局，且正式排布现在会顺带写盘 quad_cache.json：
     # 缓存按例隔离（清空 + 跑完还原），写盘路径指到临时文件，否则测试会
     # 把 quad_cache.json 落进仓库目录、上一下的缓存漏进下一例
-    prev_min_cache = dict(wm._QUAD_MIN_CACHE)
-    prev_max_cache = dict(wm._QUAD_MAX_CACHE)
-    prev_stamp = dict(wm._QUAD_CACHE_STAMP)
+    prev_min_cache = dict(mod._QUAD_MIN_CACHE)
+    prev_max_cache = dict(mod._QUAD_MAX_CACHE)
+    prev_stamp = dict(mod._QUAD_CACHE_STAMP)
     keep_cache = bool(kw.pop("keep_cache", False))
     if not keep_cache:
-        wm._QUAD_MIN_CACHE.clear()
-        wm._QUAD_MAX_CACHE.clear()
-        wm._QUAD_CACHE_STAMP.clear()
+        mod._QUAD_MIN_CACHE.clear()
+        mod._QUAD_MAX_CACHE.clear()
+        mod._QUAD_CACHE_STAMP.clear()
     _cache_fd, _cache_path = tempfile.mkstemp(suffix=".json")
     os.close(_cache_fd)
-    wm._quad_cache_file = lambda: _cache_path
+    mod._quad_cache_file = lambda: _cache_path
     predict = kw.pop("predict", None)
 
     class _Mons:
@@ -111,8 +114,8 @@ def _run(wins, mons, **kw):
             fullscreen.discard(hwnd)
         return True
 
-    wm._ax_is_fullscreen = _fullscreen
-    wm._ax_set_fullscreen = _set_fullscreen
+    mod._ax_is_fullscreen = _fullscreen
+    mod._ax_set_fullscreen = _set_fullscreen
 
     def _rect(hwnd, *a, **k):
         return readback.get(hwnd) or state.get(hwnd) or (0, 0, 0, 0)
@@ -124,30 +127,30 @@ def _run(wins, mons, **kw):
     def _exact(hwnd, x, y, w, h):
         return (x, y, max(1, w - 1), h) if hwnd not in readback else (x, y, w, h)
 
-    wm.monitors = _Mons()
-    wm.list_target_windows = lambda: wins
-    wm._find_window = lambda hwnd: next(
+    mod.monitors = _Mons()
+    mod.list_target_windows = lambda: wins
+    mod._find_window = lambda hwnd: next(
         (w for w in wins if w["hwnd"] == hwnd), None)
-    wm.get_window_rect = _rect
-    wm.push_undo = lambda *a, **k: None
+    mod.get_window_rect = _rect
+    mod.push_undo = lambda *a, **k: None
     # 最小尺寸探测本身会真的写 AppleScript 动用户的窗口，单测里必须假掉
-    wm._osa = lambda script: ""
+    mod._osa = lambda script: ""
     # 窗口间距固定成 12/False：下面各例的期望几何是按这个值算出来的，不能跟着
     # 开发机 settings.json 漂（用户改一次间距，全套数值就全错）
-    wm._gap_settings = lambda: (12, False)
-    wm._probe_min_size = lambda hwnd, at_x, at_y: tuple(
+    mod._gap_settings = lambda: (12, False)
+    mod._probe_min_size = lambda hwnd, at_x, at_y: tuple(
         min_sizes.get(hwnd, (0, 0)))
     # _readback_rect 会走真实 CG 枚举（list_windows_front_to_back）去找
     # 「刚写入的那个窗口」——单测里没有真机窗口，必须换成 fake 的读回。
-    wm.list_windows_front_to_back = lambda *a, **k: wins
+    mod.list_windows_front_to_back = lambda *a, **k: wins
 
     def _readback(hwnd, target=None):
         return readback.get(hwnd) or state.get(hwnd) or (0, 0, 0, 0)
 
-    wm._readback_rect = _readback
+    mod._readback_rect = _readback
     # _settled_readback 在动画未停时会再等 0.35s 读一次；单测里
     # 没有真动画，直接复用同一份 fake 读回即可。
-    wm._settled_readback = _readback
+    mod._settled_readback = _readback
 
     def _place(hwnd, x, y, w, h, activate=True):
         placed.append((hwnd, x, y, w, h))
@@ -180,40 +183,40 @@ def _run(wins, mons, **kw):
         # 预演夹具：注入「上次实测」缓存；set_window_rect / _probe_min_size
         # 换成抛异常——预演必须一个窗口都不动、一次探测都不做（探测要写
         # AppleScript 缩窗）
-        wm._QUAD_MIN_CACHE.update(predict.get("mins") or {})
-        wm._QUAD_MAX_CACHE.update(predict.get("maxes") or {})
+        mod._QUAD_MIN_CACHE.update(predict.get("mins") or {})
+        mod._QUAD_MAX_CACHE.update(predict.get("maxes") or {})
 
         def _boom(*a, **k):
             raise AssertionError("预演不得写入 / 探测窗口")
 
-        wm.set_window_rect = _boom
-        wm._probe_min_size = _boom
+        mod.set_window_rect = _boom
+        mod._probe_min_size = _boom
         try:
-            warns, detail = wm.quad_predict(**kw)
+            warns, detail = mod.quad_predict(**kw)
         finally:
             for k, v in prev.items():
                 setattr(wm, k, v)
-            wm._QUAD_MIN_CACHE.clear()
-            wm._QUAD_MIN_CACHE.update(prev_min_cache)
-            wm._QUAD_MAX_CACHE.clear()
-            wm._QUAD_MAX_CACHE.update(prev_max_cache)
-            wm._QUAD_CACHE_STAMP.clear()
-            wm._QUAD_CACHE_STAMP.update(prev_stamp)
+            mod._QUAD_MIN_CACHE.clear()
+            mod._QUAD_MIN_CACHE.update(prev_min_cache)
+            mod._QUAD_MAX_CACHE.clear()
+            mod._QUAD_MAX_CACHE.update(prev_max_cache)
+            mod._QUAD_CACHE_STAMP.clear()
+            mod._QUAD_CACHE_STAMP.update(prev_stamp)
         return warns, detail, placed
 
-    wm.set_window_rect = _place
+    mod.set_window_rect = _place
     try:
-        ok = wm.snap_four_quad(**kw)
+        ok = mod.snap_four_quad(**kw)
     finally:
         for k, v in prev.items():
             setattr(wm, k, v)
         if not keep_cache:
-            wm._QUAD_MIN_CACHE.clear()
-            wm._QUAD_MIN_CACHE.update(prev_min_cache)
-            wm._QUAD_MAX_CACHE.clear()
-            wm._QUAD_MAX_CACHE.update(prev_max_cache)
-            wm._QUAD_CACHE_STAMP.clear()
-            wm._QUAD_CACHE_STAMP.update(prev_stamp)
+            mod._QUAD_MIN_CACHE.clear()
+            mod._QUAD_MIN_CACHE.update(prev_min_cache)
+            mod._QUAD_MAX_CACHE.clear()
+            mod._QUAD_MAX_CACHE.update(prev_max_cache)
+            mod._QUAD_CACHE_STAMP.clear()
+            mod._QUAD_CACHE_STAMP.update(prev_stamp)
     return ok, placed
 
 

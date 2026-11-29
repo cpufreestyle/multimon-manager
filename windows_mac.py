@@ -3765,6 +3765,40 @@ def _quad_pick_windows(wants, use_pinned=True):
     return picked, picked_corners, missing
 
 
+def _quad_overlap_metrics(rects):
+    """实测几何的重叠度量：返回 (是否重叠, 左右重叠量, 上下重叠量)。
+
+    纯函数（只算几何，不碰窗口），原先是 snap_four_quad 里的内嵌函数——
+    提到模块级是为了能单独单测，也能被别的排布路径复用。
+
+    - 重叠：任意两个窗口同时在这两轴上压盖 >8px 就算重叠；
+    - 左右/上下重叠量：**只有 4 个窗口时**才有意义——上排 = 顶边较小的两格、
+      下排 = 其余两格（摆放时就是按这个顺序写的），量的是这两排之间压了多少。
+      少于 4 个时返回 0（那时的「压住」由上面的两两重叠判定负责）。
+    """
+    rows = list(rects or [])
+    pairwise = False
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            a, b = rows[i], rows[j]
+            ov_w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+            ov_h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+            if ov_w > 8 and ov_h > 8:
+                pairwise = True
+                break
+        if pairwise:
+            break
+    if len(rows) != 4:
+        return pairwise, 0, 0
+    by_top = sorted(rows, key=lambda r: r[1])
+    by_left = sorted(rows, key=lambda r: r[0])
+    ov_y = max(0, max(r[1] + r[3] for r in by_top[:2])
+               - min(r[1] for r in by_top[2:]))
+    ov_x = max(0, max(r[0] + r[2] for r in by_left[:2])
+               - min(r[0] for r in by_left[2:]))
+    return pairwise, ov_x, ov_y
+
+
 def snap_four_quad(tl_hwnd=None, tr_hwnd=None, bl_hwnd=None, br_hwnd=None,
                    use_pinned=True, monitor=None, split_x=0.5, split_y=0.5,
                    smart=False):
@@ -4207,26 +4241,8 @@ def snap_four_quad(tl_hwnd=None, tr_hwnd=None, bl_hwnd=None, br_hwnd=None,
     # 标题栏占位都会让窗口实际比格子大，只有实测才反映用户看到的重叠。
     # 上排 = 顶边较小的两格、下排 = 其余两格（摆放时就是按这个顺序写的）。
     live = [r for _h, _w, r in report if r]
-
-    def _pairwise_overlap(rows):
-        """任意两个窗口同时在这两轴上压盖 >8px 就算重叠。"""
-        for i in range(len(rows)):
-            for j in range(i + 1, len(rows)):
-                a, b = rows[i], rows[j]
-                ov_w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
-                ov_h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
-                if ov_w > 8 and ov_h > 8:
-                    return True
-        return False
-
-    overlap = _pairwise_overlap(live)
+    overlap, real_ov_x, real_ov_y = _quad_overlap_metrics(live)
     if len(live) == 4:
-        rows = sorted(live, key=lambda r: r[1])
-        cols = sorted(live, key=lambda r: r[0])
-        real_ov_y = max(0, max(r[1] + r[3] for r in rows[:2])
-                        - min(r[1] for r in rows[2:]))
-        real_ov_x = max(0, max(r[0] + r[2] for r in cols[:2])
-                        - min(r[0] for r in cols[2:]))
         if real_ov_x or real_ov_y:
             notes.append("四格没完全排开：实测上下重叠 %dpx、左右重叠 %dpx"
                          % (real_ov_y, real_ov_x))
