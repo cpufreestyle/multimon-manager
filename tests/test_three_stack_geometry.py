@@ -448,6 +448,40 @@ class TestThreeStackLearnsMaxCap(unittest.TestCase):
         self.assertGreaterEqual(len(self.save_calls), 1,
                                 "学到新的尺寸上限后应调用 _quad_cache_save 落盘")
 
+    def test_cap_logging_formats_without_error(self):
+        """上限那条日志必须能成功格式化（%d 收到数字而不是列表）。"""
+        import logging
+        errors = []
+        messages = []
+
+        class _Err(logging.Handler):
+            def emit(self, record):
+                # %-格式化发生在 getMessage() 里；参数类型不对就在这里炸
+                try:
+                    messages.append(record.getMessage())
+                except Exception:  # noqa: BLE001
+                    errors.append(record)
+
+            def handleError(self, record):
+                errors.append(record)
+
+        handler = _Err()
+        logger = logging.getLogger("windows_mac")
+        old_level = logger.level
+        logger.setLevel(logging.INFO)   # 默认 root 是 WARNING，info 会被过滤
+        logger.addHandler(handler)
+        try:
+            wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                                bot_hwnd="C::c", use_pinned=False, monitor=0)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+        self.assertEqual(errors, [],
+                         "上限学习日志格式化失败（logging 会吞掉异常并中断"
+                         "学习循环的收尾）")
+        cap_msgs = [m for m in messages if "最大尺寸" in m]
+        self.assertTrue(cap_msgs, "应记录一条上限学习日志")
+
 
 @unittest.skipIf(sys.platform != "darwin",
                  "本类驱动 windows_mac.snap_three_stack 的真实代码路径；"
@@ -537,6 +571,120 @@ class TestThreeStackTopPushNotMistakenForCap(unittest.TestCase):
                             bot_hwnd="C::c", use_pinned=False, monitor=0)
         self.assertNotIn("A::a", wm._QUAD_MAX_CACHE,
                          "菜单栏下压不是 App 尺寸上限，不该记进 _QUAD_MAX_CACHE")
+
+
+@unittest.skipIf(sys.platform != "darwin",
+                 "本类驱动 windows_mac.snap_three_stack 的真实代码路径；"
+                 "Windows 侧另有实现。")
+class TestThreeStackStripLearnsWithClampedTop(unittest.TestCase):
+    """顶段**同时**被顶大时，条带仍要学到——否则顶段压住中段。
+
+    真机 2026-11-28 竖屏三栏实测：顶段 zenclean 最小高 752（> 格子 683），
+    被 App 顶大；同时菜单栏把顶边下压 31px。旧实现的条带判据掺了高度条件
+    （abs(读回高 - 写入高) <= 8），顶段一被顶大就不成立 → 条带永远学不到 →
+    后续分高一直按整屏高 2048 算 → 顶段比工作区高出一个条带 → 压住中段
+    （真机实测压住 23px，脚本报 FAIL）。
+
+    这里断言：顶段被顶大 + 顶边下压同时发生时，条带仍被学到，且三段
+    按实测几何首尾相接、互不重叠。
+    """
+
+    def setUp(self):
+        self._prev_set = wm.set_window_rect
+        self._prev_fresh = wm._fresh_rect
+        self._prev_cg = wm._cg_rect
+        self._prev_list = wm.list_target_windows
+        self._prev_mons = wm.monitors.enum_monitors
+        self._prev_pin = getattr(wm, "_pinned_target", None)
+        self._saved_min = dict(wm._QUAD_MIN_CACHE)
+        self._saved_max = dict(wm._QUAD_MAX_CACHE)
+        self._saved_strip = dict(wm._TOP_STRIP_CACHE)
+
+        self.WORK = (1512, -1066, 1152, 2048)
+        self.PUSH = 31            # 菜单栏下压
+        self.TOP_MIN_H = 752      # 顶段最小高（被 App 顶大）
+        self.writes = []
+        self.rect = {}
+
+        def fake_set(hwnd, x, y, w, h, activate=True, **_k):
+            self.writes.append((hwnd, (x, y, w, h)))
+            eff_y = y + self.PUSH if y == self.WORK[1] else y
+            # 顶段被 App 顶大到最小高
+            eff_h = max(h, self.TOP_MIN_H) if hwnd == "A::a" else h
+            self.rect[hwnd] = (x, eff_y, w, eff_h)
+            return True
+
+        def fake_fresh(hwnd):
+            return self.rect.get(hwnd, (0, 0, 0, 0))
+
+        def fake_cg(hwnd):
+            r = self.rect.get(hwnd)
+            if r is None:
+                return (0, 0, 0, 0)
+            return (r[0], r[1] - self.PUSH if r[1] != self.WORK[1] else r[1],
+                    r[2], r[3])
+
+        wm.set_window_rect = fake_set
+        wm._fresh_rect = fake_fresh
+        wm._cg_rect = fake_cg
+        wm.list_target_windows = lambda: [
+            {"hwnd": "A::a", "owner": "A", "name": "a", "pid": 44001,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "B::b", "owner": "B", "name": "b", "pid": 44002,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+            {"hwnd": "C::c", "owner": "C", "name": "c", "pid": 44003,
+             "x": 0, "y": 0, "w": 600, "h": 400},
+        ]
+        wm.monitors.enum_monitors = lambda force=False: [
+            Mon("Mi", *self.WORK[:2], self.WORK[2], self.WORK[3], *self.WORK)]
+        wm._pinned_target = None
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MAX_CACHE.clear()
+        wm._TOP_STRIP_CACHE.clear()
+
+    def tearDown(self):
+        wm.set_window_rect = self._prev_set
+        wm._fresh_rect = self._prev_fresh
+        wm._cg_rect = self._prev_cg
+        wm.list_target_windows = self._prev_list
+        wm.monitors.enum_monitors = self._prev_mons
+        wm._pinned_target = self._prev_pin
+        wm._QUAD_MIN_CACHE.clear()
+        wm._QUAD_MIN_CACHE.update(self._saved_min)
+        wm._QUAD_MAX_CACHE.clear()
+        wm._QUAD_MAX_CACHE.update(self._saved_max)
+        wm._TOP_STRIP_CACHE.clear()
+        wm._TOP_STRIP_CACHE.update(self._saved_strip)
+
+    def test_strip_is_learned_even_when_top_is_clamped(self):
+        """顶段被顶大时，菜单栏条带仍要被学到（否则顶段压住中段）。"""
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        self.assertIn(("Mi", 0), wm._TOP_STRIP_CACHE,
+                      "顶段被顶大时菜单栏条带仍要学到")
+        self.assertEqual(wm._TOP_STRIP_CACHE[("Mi", 0)], self.PUSH)
+
+    def test_top_does_not_overlap_middle(self):
+        """三段按实测几何首尾相接、互不重叠。"""
+        wl, wt, ww, wh = self.WORK
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        top = self.rect["A::a"]
+        mid = self.rect["B::b"]
+        bot = self.rect["C::c"]
+        self.assertLessEqual(top[1] + top[3], mid[1] + 1,
+                             "顶段压住中段 %dpx" % (top[1] + top[3] - mid[1]))
+        self.assertLessEqual(mid[1] + mid[3], bot[1] + 1,
+                             "中段压住末段 %dpx" % (mid[1] + mid[3] - bot[1]))
+
+    def test_bottom_is_flush_with_work_bottom(self):
+        """末段底边贴住工作区底（982）。"""
+        wl, wt, ww, wh = self.WORK
+        wm.snap_three_stack(top_hwnd="A::a", mid_hwnd="B::b",
+                            bot_hwnd="C::c", use_pinned=False, monitor=0)
+        bot = self.rect["C::c"]
+        self.assertAlmostEqual(bot[1] + bot[3], wt + wh, delta=8,
+                               msg="末段底边应贴住工作区底边")
 
 
 if __name__ == "__main__":

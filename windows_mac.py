@@ -1900,12 +1900,16 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
         # 必须拿它当基准，否则会把「菜单栏下压 31px」误判成 App 的尺寸上限
         # （四宫格 _quad_write 早就踩过这个坑，注释在 place_tile 上）。
         want_h = []
+        top_pushed = 0
+        y0 = wt + strip          # 顶段这一趟请求的 y（用于算下压量）
+        y = y0
         for i, (hwnd, h) in enumerate(zip((top_hwnd, mid_hwnd, bot_hwnd),
                                            heights)):
             if i == 0:
                 _ay, ah, _pushed = place_tile(hwnd, wl, y, ww, h,
                                               activate=False)
                 want_h.append(int(ah))
+                top_pushed = int(_pushed or 0)
             else:
                 set_window_rect(hwnd, wl, y, ww, h, activate=False)
                 want_h.append(int(h))
@@ -1915,12 +1919,26 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
         changed = False
         got_top = _fresh_rect(top_hwnd)
         valid_top = bool(got_top) and got_top != (0, 0, 0, 0)
-        # ① 顶边条带学习（只接受合理下压量：窗口没写动时读回的是旧位置，
-        #    不能拿它当条带，否则会把未生效的写入误当成菜单栏高度）。
+        # ① 顶边条带学习：这一趟顶段实际落在 work_top 之下多少，就是菜单栏
+        #    占住的条带，扣掉它重分剩余高度。
+        #
+        #    判据**只看位置**，不能掺高度条件：顶段同时被 App 最小尺寸顶大时
+        #    （真机 zenclean 最小高 752 > 格子 683），读回高度 ≠ 写入高度，
+        #    旧判据 abs(读回高 - 写入高) <= 8 会不成立 → 条带永远学不到 →
+        #    后续分高一直按整屏高算 → 顶段比工作区高出一个条带 → 压住中段
+        #    （真机实测压住 23px）。条带是**位置**概念，与高度无关。
+        #
+        #    取值优先用 place_tile 返回的下压像素（它内部用 CG 几何确认过
+        #    写入生效，最可靠）；它在下压与尺寸钳制同时发生时会是 0
+        #    （place_tile 检测到读回尺寸与请求不符就放弃补偿），此时回退到
+        #    「读回 y - 请求 y」，并用宽度一致确认写入确实生效。
         if valid_top:
-            learned = int(got_top[1]) - int(wt)
-            if (strip < learned <= 120
-                    and abs(int(got_top[3]) - int(want_h[0])) <= 8):
+            learned = 0
+            if top_pushed > 0:
+                learned = top_pushed
+            elif abs(int(got_top[2]) - int(ww)) <= 8:
+                learned = int(got_top[1]) - int(y0)
+            if strip < learned <= 120:
                 strip = learned
                 _TOP_STRIP_CACHE[key] = strip
                 changed = True
@@ -1970,7 +1988,7 @@ def snap_three_stack(top_hwnd=None, mid_hwnd=None, bot_hwnd=None, use_pinned=Tru
                     logger.info(
                         "三栏：%s 最大尺寸 %dx%d（要求 %dx%d），缩格让位",
                         hwnd.split("::")[0], merged[0], merged[1],
-                        int(act[2]), want_h)
+                        int(act[2]), int(want_h[i]))
         if not changed:
             break
         rounds += 1
