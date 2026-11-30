@@ -18,6 +18,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import cmd_channel  # noqa: E402
 
+# 常驻崩溃诊断：托盘是独立进程、有自己的 Tk mainloop，崩溃后用户只会觉得
+# 「托盘按钮没反应」。faulthandler 把致命信号时的 Python 栈写进单独文件，
+# 便于回溯（与主进程分开，避免两个进程抢写同一文件）。
+try:
+    import faulthandler
+    import tempfile
+    _tf = open(os.path.join(tempfile.gettempdir(),
+                            "multimon-tray-crash.log"),
+               "a", encoding="utf-8", buffering=1)
+    faulthandler.enable(file=_tf, all_threads=True)
+    globals()["_faulthandler_file"] = _tf   # 持有引用，防 GC 关闭
+except Exception:  # noqa: BLE001
+    pass
+
 
 def _main_alive(pid):
     """主进程是否还活着（PID 复用也算死：用 starttime 校验）。"""

@@ -13,7 +13,7 @@
 |---|---|
 | 当前 HEAD | `3f45712`（`master` 与 `origin/master` 同步，工作区干净） |
 | 版本 | 0.3.3 |
-| 测试基线 | `python@3.14` 全套 **708 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
+| 测试基线 | `python@3.14` 全套 **726 例 OK**（`skipped=73`，全部是 Windows 专属用例按平台跳过） |
 | 运行形态 | `dist/多屏管理器.app` —— launcher 选一个真能 `import tkinter` 的 python 跑 `main.py` |
 | 最近三条修复 | ① 关窗不再弹模态框（否则事件循环假死）② 二次启动唤醒已有实例 ③ 僵死实例自动接管 |
 | 最近一条功能 | macOS 原生毛玻璃（`mac_glass.py`）+ 紧凑控件样式 |
@@ -704,6 +704,68 @@ zenclean 最小高 752 > 格子 683），读回高度 ≠ 写入高度 → 判�
 - `verify_stack_portrait_real.py`：三段偏差 (0,0,0,0)，末段贴住屏底
 - `verify_portrait_zones_real.py`：竖屏 7/7 + 主屏 7/7 全部 OK，偏差均
   (0,0,0,0)
+
+## 2.15 拖拽浮层点击穿透的 objc 野指针崩溃（2026-11-30 追加）
+
+### 现象
+
+真机概率性 `EXC_BAD_ACCESS`（`KERN_PROTECTION_FAILURE at 0x7a…/0x75…`），栈：
+
+```
+objc_msgSend ← ffi_call ← _ctypes_callproc ← PythonCmd ← AfterProc
+```
+
+即 **Tk `after` 定时器回调 → ctypes → objc_msgSend 野指针**。§2.11 修掉了
+`monitors_mac._ns_screen_frames` 那处，但真机**又崩了**（00:16 / 00:49 两份报告），
+说明还有第二处独立的 objc 野指针路径。
+
+### 根因（实测复现，非读码推断）
+
+`snap_preview._set_ignores_mouse_events` 把 `winfo_id()` 当 ObjC 对象直接发
+`window` 消息。但 **Python 3.14 + Tcl 9.1 上 Tk 的 `winfo_id()` 不保证是合法
+对象指针**——窗口未 realize / 已失效时是个非零野指针，`objc_msgSend` 读它的
+isa 就段错误。而浮层 `show()` 正是在拖拽的 after 定时器里调用，所以栈顶是
+AfterProc。
+
+复现证据（用 `faulthandler` 抓 Python 栈）：对未 realize 的真实 Toplevel
+`winfo_id()`、或任意非零垃圾值调用旧 `_set_ignores_mouse_events`，**稳定崩在
+`snap_preview.py:149`**（`ffi_call→objc_msgSend`），崩溃地址与真机报告一致。
+
+### 修复
+
+不再碰裸 `winfo_id`。改为从 `[NSApp windows]` 按唯一标题（`_SNAP_TITLE`）定位
+这个浮层的**活** NSWindow，只对 AppKit 亲自返回的指针发消息、且每次发前判空。
+与 `mac_glass._window_for_title` 同一套安全模式。overrideredirect 无边框，标题
+不显示但可被 AppKit 枚举匹配。
+
+配套：`_enable_click_through` 空标题/精确匹配（避免误命中第一个窗口）；浮层
+首次映射晚于第一帧时按帧重试至多 24 次（约 1.2s），不永久放弃；Windows 分支
+保持 `winfo_id`→HWND 原样（HWND 是合法句柄，无效只返回错误、不崩）。
+
+### 常驻崩溃诊断（本轮一并加）
+
+`main.py` 与 `_tray_panel.py` 在启动最早处 `faulthandler.enable(file=...,
+all_threads=True)`，把致命信号时的**所有线程 Python 栈**写到
+
+- `$TMPDIR/multimon-manager-crash.log`（主进程）
+- `$TMPDIR/multimon-tray-crash.log`（托盘）
+
+历史上这类 C 层崩溃 try/except 抓不到、极难定位；现在真机再崩会直接留下
+确切 Python 行。已实测验证诊断链路有效（用 `faulthandler._sigsegv()` 触发，
+crash 日志正确记录了 Python 栈）。必须在 `import backend` 之前启用，才能覆盖
+导入期崩溃。
+
+### 测试
+
+`tests/test_snap_preview_clickthrough.py` 4 例（坏/空标题返回 False 不崩、真实
+浮层 `bound=True`、源码回归护栏）。全套 **726 例 OK（skipped=73）**。
+
+### 教训
+
+一个「objc 野指针崩溃」在这个项目里可能是**多处**同类 bug。§2.11 修了
+monitors_mac，但 snap_preview 是独立的第二处。凡是「把某个指针直接 `msgSend`」
+的地方都要问：这个指针是从 AppKit 拿的活对象，还是 Tk 给的 `winfo_id`？后者
+在 3.14+Tcl9.1 上不可信。
 
 ## 3. 已知平台限制（不要「修」，已文档化）
 

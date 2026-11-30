@@ -55,6 +55,28 @@ def _setup_logging():
 
 _setup_logging()
 
+# 常驻崩溃诊断：真机偶发原生崩溃（objc_msgSend 野指针 / 事件 tap 等），栈在
+# C 层、Python try/except 抓不到，历史上定位极其困难。faulthandler 在收到
+# SIGSEGV/SIGABRT 等致命信号时，把**所有线程的 Python 栈**写进崩溃日志，
+# 下次再崩就能直接看到是哪一行原生调用触发的（本项目就是靠它+复盘定位到
+# snap_preview 的野指针）。开销极低，且必须在 import backend 之前开，
+# 才能覆盖导入期可能的崩溃。
+CRASH_LOG_PATH = os.path.join(tempfile.gettempdir(), "multimon-manager-crash.log")
+
+
+def _enable_faulthandler():
+    try:
+        import faulthandler
+        fh = open(CRASH_LOG_PATH, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=fh, all_threads=True)
+        # 保住文件对象引用，否则 GC 关闭后 dump 丢失
+        globals()["_faulthandler_file"] = fh
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_enable_faulthandler()
+
 import backend
 import cmd_channel
 import settings
