@@ -97,6 +97,41 @@ def _snapshot(root):
     return out
 
 
+def _load_baseline(path):
+    """读基线，按当前平台过滤平台专属条目。
+
+    界面里有一部分控件是**按平台条件建**的，快照跨平台本来就不该完全
+    一致（实测 2026-11-30）：
+
+    - 「置顶切换」按钮只在 Windows 有（ui.py 里 `if getattr(b,
+      "toggle_topmost", None) is not None`）；
+    - 「自动隐藏 Dock 栏」那一块只在 macOS 有（`if getattr(b, "IS_MAC",
+      False)`）。
+
+    这两条都是拆分 _build_window_tools **之前**就有的平台差异，不是拆分
+    引入的。所以基线里用行尾标记注明归属（`# mac` / `# win`），比对时按
+    当前平台取对应的那一份——两个平台都能真的锁住结构，而不是把整个
+    测试在其中一个平台上跳过。
+
+    不写标记的行 = 两个平台都该有。
+    """
+    platform = "mac" if sys.platform == "darwin" else "win"
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if not line.strip():
+                continue
+            body, sep, tag = line.rpartition("#")
+            if sep:
+                tag = tag.strip()
+                if tag and tag != platform:
+                    continue      # 别的平台的条目，本平台不该有
+                line = body.rstrip()
+            out.append(line)
+    return out
+
+
 def _walk(widget, out):
     try:
         path = _widget_path(widget)
@@ -167,8 +202,7 @@ class TestWindowToolsStructure(unittest.TestCase):
         baseline_path = os.path.join(_TESTS_DIR, "ui_window_tools_baseline.txt")
         if not os.path.exists(baseline_path):
             self.skipTest("基线文件尚未生成")
-        with open(baseline_path, encoding="utf-8") as f:
-            baseline = [ln.rstrip("\n") for ln in f if ln.strip()]
+        baseline = _load_baseline(baseline_path)
         cur = ["%s | %s" % s for s in self.snap]
         if cur != baseline:
             only_new = [x for x in cur if x not in baseline]

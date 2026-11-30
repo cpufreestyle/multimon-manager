@@ -51,6 +51,10 @@ class TestSecondLaunchWakesWindow(unittest.TestCase):
                 run.return_value = mock.Mock(stdout="12345\n")
                 self.assertEqual(main._lock_holder_pid(), 12345)
 
+    @unittest.skipIf(sys.platform == "win32",
+                     "接管僵死实例是 macOS 独有的一套（锁文件 + lsof + flock + "
+                     "ps + SIGKILL）；Windows 用命名互斥体，不存在僵死占锁，"
+                     "main._take_over_stale_instance() 在那里直接返回 False")
     def test_take_over_kills_only_apps_not_self(self):
         """接管时不能杀掉自己这条链——否则新实例刚起来就消失。"""
         with mock.patch.object(main, "_lock_holder_pid", return_value=100), \

@@ -298,6 +298,15 @@ def _main_window_visible():
 
 def _take_over_stale_instance():
     """僵死的旧实例占着锁：杀掉它，让当前进程接管。"""
+    # 这套接管逻辑整条是 POSIX 专有的：锁文件 + lsof 反查 + fcntl.flock +
+    # ps -ax 列进程 + signal.SIGKILL 杀进程。Windows 上用的是命名互斥体
+    # （CreateMutexW），进程一退出内核就释放，根本不存在「僵死实例占着锁」
+    # 这回事——真出现无响应，也是窗口卡住而不是锁不放。
+    # 不加这道守卫的话，Windows 上每次「已有实例」都会白跑一次 lsof 子进程
+    # （Windows 没有 lsof），而且 signal.SIGKILL 在 Windows 上不存在，
+    # 一旦 PID 被算出来就直接 AttributeError。
+    if sys.platform == "win32":
+        return False
     pid = _lock_holder_pid()
     if not _pid_is_ours(pid):
         return False

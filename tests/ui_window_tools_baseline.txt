@@ -48,6 +48,7 @@ Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[3]/Button[2
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[3]/Button[3] | Button
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[3]/Button[4] | Button
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[3]/Button[5] | Button
+Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[3]/Button[6] | Button  # win
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[4] | Frame
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[4]/Label[0] | Label
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[1]/Labelframe[0]/Frame[4]/Spinbox[0] | Spinbox
@@ -264,10 +265,10 @@ Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1] | Labelframe
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Checkbutton[0] | Checkbutton
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Checkbutton[1] | Checkbutton
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Button[0] | Button
-Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0] | Frame
-Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Checkbutton[0] | Checkbutton
-Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Label[0] | Label
-Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Label[1] | Label
+Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0] | Frame  # mac
+Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Checkbutton[0] | Checkbutton  # mac
+Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Label[0] | Label  # mac
+Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[1]/Frame[0]/Label[1] | Label  # mac
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[2] | Labelframe
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[2]/Label[0] | Label
 Tk/Frame[0]/Frame[2]/Canvas[0]/Frame[0]/Frame[3]/Labelframe[2]/Frame[0] | Frame
