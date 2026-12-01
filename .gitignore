@@ -13,6 +13,7 @@ app.png
 
 # 构建产物（build.py / PyInstaller 生成）
 build/
+MultiMonManager.exe
 app.icns
 dist/
 *.spec
