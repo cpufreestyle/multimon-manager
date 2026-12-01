@@ -270,6 +270,176 @@ def _our_process_pids(exclude=None):
     return pids
 
 
+def _win_process_start_time(pid):
+    """Windows 进程创建时间（Unix 时间戳），读不到返回 None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", wintypes.DWORD),
+                ("dwHighDateTime", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        creation = _FILETIME()
+        exit_time = _FILETIME()
+        kernel_time = _FILETIME()
+        user_time = _FILETIME()
+        try:
+            if not kernel32.GetProcessTimes(
+                    handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                return None
+            filetime = ((creation.dwHighDateTime << 32)
+                        | creation.dwLowDateTime)
+            # Windows FILETIME 是自 1601-01-01 的 100ns 数；换成 Unix 秒。
+            return filetime / 10000000.0 - 11644473600
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _win_process_image_name(pid):
+    """Windows 进程的可执行文件完整路径，读不到返回 None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_wchar),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _win_our_process_pids(exclude=None):
+    """列出 Windows 上属于本 App 的进程 PID。
+
+    打包运行时只认 `MultiMonManager.exe`（托盘面板也是同一个 exe、只是
+    环境变量 `MMM_TRAY=1`）；这样不会把其它应用、`python.exe` 或系统进程
+    算进接管范围。源码运行时通常是 `python.exe main.py`，Windows 接管没有
+    可查询的 exe 名；那一侧交给用户自己从源码运行时只启动一个进程即可。
+    """
+    if sys.platform != "win32":
+        return []
+    exclude = exclude or set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        psapi = ctypes.windll.psapi
+        psapi.EnumProcesses.argtypes = [
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        psapi.EnumProcesses.restype = wintypes.BOOL
+
+        capacity = 4096
+        pids = (wintypes.DWORD * capacity)()
+        needed = wintypes.DWORD()
+        if not psapi.EnumProcesses(
+                pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+            return []
+        count = needed.value // ctypes.sizeof(wintypes.DWORD)
+        result = []
+        for pid in pids[:count]:
+            value = int(pid)
+            if value in exclude or value == os.getpid() or value == os.getppid():
+                continue
+            image = _win_process_image_name(value)
+            if not image:
+                continue
+            name = os.path.basename(image).lower()
+            if name in {"multimonmanager.exe", "多屏管理器.exe"}:
+                result.append(value)
+        return result
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _win_terminate_pid(pid):
+    """强制结束一个 Windows 进程，成功关闭句柄并等待退出。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(
+            0x0001 | 0x00100000,  # PROCESS_TERMINATE | SYNCHRONIZE
+            False, pid)
+        if not handle:
+            return False
+        try:
+            if not kernel32.TerminateProcess(handle, 1):
+                return False
+            kernel32.WaitForSingleObject(handle, 3000)
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _wait_for_open_ack(timeout=3.0):
     """等旧实例回唤醒回执；返回 ok / fail / None（无响应）。"""
     deadline = time.time() + timeout
@@ -283,6 +453,54 @@ def _wait_for_open_ack(timeout=3.0):
 
 def _main_window_visible():
     """主窗口当前是否在屏上（用来独立确认唤醒是否真的生效）。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowTextW.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(ctypes.c_wchar),
+                ctypes.c_int,
+            ]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.GetWindowRect.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.RECT),
+            ]
+            user32.GetWindowRect.restype = wintypes.BOOL
+
+            found = {"value": False}
+
+            def enum_cb(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(
+                    hwnd, buf, ctypes.sizeof(buf) // ctypes.sizeof(ctypes.c_wchar))
+                title = buf.value
+                if not title.startswith("多屏管理器 ·"):
+                    return True
+                rect = wintypes.RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    found["value"] = True
+                    return False
+                return True
+
+            callback_type = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            callback = callback_type(enum_cb)
+            user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.EnumWindows(callback, 0)
+            return found["value"]
+        except Exception:  # noqa: BLE001
+            return False
     try:
         import windows_mac as wm
         for w in wm.list_windows_front_to_back(min_size=200):
@@ -298,15 +516,29 @@ def _main_window_visible():
 
 def _take_over_stale_instance():
     """僵死的旧实例占着锁：杀掉它，让当前进程接管。"""
-    # 这套接管逻辑整条是 POSIX 专有的：锁文件 + lsof 反查 + fcntl.flock +
-    # ps -ax 列进程 + signal.SIGKILL 杀进程。Windows 上用的是命名互斥体
-    # （CreateMutexW），进程一退出内核就释放，根本不存在「僵死实例占着锁」
-    # 这回事——真出现无响应，也是窗口卡住而不是锁不放。
-    # 不加这道守卫的话，Windows 上每次「已有实例」都会白跑一次 lsof 子进程
-    # （Windows 没有 lsof），而且 signal.SIGKILL 在 Windows 上不存在，
-    # 一旦 PID 被算出来就直接 AttributeError。
     if sys.platform == "win32":
-        return False
+        # Windows 用命名互斥体，不需要读/清锁文件。唤醒回执失败、窗口也
+        # 没在屏时，说明旧实例没响应；枚举本程序的 MultiMonManager.exe，
+        # 只终止比当前进程更早启动的实例，并排除自己和父进程。
+        protected = {os.getpid(), os.getppid()}
+        my_start = _win_process_start_time(os.getpid())
+        if my_start is None:
+            return False
+        killed = False
+        for other in _win_our_process_pids(exclude=protected):
+            if other in protected:
+                continue
+            other_start = _win_process_start_time(other)
+            if other_start is None:
+                continue
+            # 比当前进程新启动的进程可能是守护或并发启动，不能误杀。
+            if other_start > my_start:
+                continue
+            if _win_terminate_pid(other):
+                killed = True
+                logging.getLogger(__name__).warning(
+                    "已终止僵死 Windows 实例 pid=%s", other)
+        return killed
     pid = _lock_holder_pid()
     if not _pid_is_ours(pid):
         return False
@@ -518,7 +750,8 @@ def main():
         # 旧实例僵死（轮询链断掉 / 进程卡住 / 窗口被系统回收），它还占着
         # 单例锁：不接管的话用户永远只能看到「无法打开程序」。
         if _take_over_stale_instance():
-            # 残留进程被杀后内核要一会儿才释放 flock，最多试 5 次。
+            # macOS kill 后要等 flock 释放；Windows 终止进程后要等命名互斥体
+            # 的内核句柄关闭。两边都最多试 5 次。
             for attempt in range(5):
                 time.sleep(0.6)
                 if _single_instance():

@@ -71,6 +71,40 @@ class TestSecondLaunchWakesWindow(unittest.TestCase):
         self.assertNotIn(400, killed, "杀掉了当前进程")
         self.assertNotIn(500, killed, "杀掉了父进程（守护脚本）")
 
+    def test_take_over_windows_kills_only_older_app_processes(self):
+        """Windows 接管只能终止更旧的本程序进程，绝不能终止自己和父进程。
+
+        Windows 使用命名互斥体，不走锁文件 + lsof + flock。这里 mock 三个
+        Windows 专属助手，验证 PID 选择与保护链；不碰真进程。
+        """
+        times = {
+            100: 800,
+            200: 900,
+            300: 1100,
+            400: 1000,
+            500: 950,
+        }
+        terminated = []
+
+        def terminate(pid):
+            terminated.append(pid)
+            return True
+
+        with mock.patch.object(main.sys, "platform", "win32"), \
+             mock.patch.object(main.os, "getpid", return_value=400), \
+             mock.patch.object(main.os, "getppid", return_value=500), \
+             mock.patch.object(main, "_win_process_start_time",
+                               side_effect=lambda pid: times.get(pid)), \
+             mock.patch.object(main, "_win_our_process_pids",
+                               return_value=[100, 200, 300, 400, 500]) as enum_pids, \
+             mock.patch.object(main, "_win_terminate_pid",
+                               side_effect=terminate):
+            result = main._take_over_stale_instance()
+
+        self.assertTrue(result)
+        enum_pids.assert_called_once_with(exclude={400, 500})
+        self.assertEqual(terminated, [100, 200])
+
 
 if __name__ == "__main__":
     unittest.main()
