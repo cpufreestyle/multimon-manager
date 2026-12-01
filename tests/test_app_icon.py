@@ -17,6 +17,8 @@
 - 冻结运行时也必须调用 iconbitmap，不能因为 frozen 就跳过。
 """
 import os
+import inspect
+import struct
 import sys
 import unittest
 from unittest import mock
@@ -29,6 +31,62 @@ import resources  # noqa: E402
 # 用例里的资源路径都是 C:\ 风格（PyInstaller 单文件解包目录），
 # 只在 Windows 上有意义；macOS/Linux 的资源布局不同，按平台跳过。
 IS_WIN = sys.platform == "win32"
+
+
+def _ico_entries(path):
+    """解析 .ico 的目录项：[(宽, 高, 偏移, 字节数), ...]。"""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    count = struct.unpack("<H", data[4:6])[0]
+    out = []
+    for i in range(count):
+        off = 6 + i * 16
+        width = data[off] or 256
+        height = data[off + 1] or 256
+        size = struct.unpack("<I", data[off + 8:off + 12])[0]
+        start = struct.unpack("<I", data[off + 12:off + 16])[0]
+        out.append((width, height, start, size))
+    return data, out
+
+
+@unittest.skipUnless(IS_WIN, "Windows 专属：PyInstaller 图标资源")
+class IconFormatTest(unittest.TestCase):
+    """ICO 的每个条目必须是 BMP（DIB），不能是 PNG 压缩格式。
+
+    回归背景：用户反馈任务栏/资源管理器里程序的图标显示成一条竖缝。
+    根因是 Pillow 生成 .ico 时默认把每个尺寸写成 **PNG 压缩**条目
+    （.ico 文件格式允许，资源管理器也认这个 .ico 文件），但 PyInstaller
+    嵌图标时是把各条目的**原始字节**写进 exe 的 RT_ICON 资源
+    （PyInstaller/utils/win32/icon.py:CopyIcons_FromIco）。而 Windows 的
+    图标加载器读 RT_ICON 时按 **BITMAPINFOHEADER** 解析——喂给它 PNG 字节，
+    解析出的宽高/位深全是垃圾，画出来就是那条竖缝。
+
+    所以这里锁住：build.py 产出的 app.ico 必须是纯 DIB 条目。
+    """
+
+    def test_generated_ico_has_only_dib_entries(self):
+        ico = os.path.join(build.HERE, "app.ico")
+        if not os.path.exists(ico):
+            self.skipTest("app.ico 尚未生成")
+        data, entries = _ico_entries(ico)
+        self.assertTrue(entries, "app.ico 里没有任何图像")
+        for width, height, start, size in entries:
+            head = data[start:start + 8]
+            self.assertFalse(
+                head[:8] == b"\x89PNG\r\n\x1a\n",
+                "%dx%d 的条目是 PNG 压缩格式：PyInstaller 把它原样写进 exe 的 "
+                "RT_ICON，Windows 按 BITMAPINFOHEADER 解析会得到垃圾宽高，"
+                "任务栏/资源管理器里就显示成乱码（_make_ico 必须传 "
+                "bitmap_format='bmp'）" % (width, height))
+            self.assertEqual(
+                head[:4], b"\x28\x00\x00\x00",
+                "%dx%d 的条目不是标准 DIB（biSize 应为 40）" % (width, height))
+
+    def test_make_ico_requests_bmp_bitmap_format(self):
+        """_make_ico 必须显式要 bitmap_format='bmp'——Pillow 默认给 PNG。"""
+        src = inspect.getsource(build._make_ico)
+        self.assertIn("bitmap_format", src,
+                      "_make_ico 没有指定 bitmap_format，Pillow 会写 PNG 条目")
 
 
 @unittest.skipUnless(IS_WIN, "Windows 专属：PyInstaller 资源布局")

@@ -399,8 +399,20 @@ def _make_ico(icon_png, out_ico):
     try:
         from PIL import Image
         img = Image.open(icon_png).convert("RGBA")
-        img.save(out_ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64),
-                                 (128, 128), (256, 256)])
+        # bitmap_format="bmp" 不能省：Pillow 默认把每个尺寸写成 **PNG 压缩**
+        # 条目，而 .ico 文件格式允许这么干、Windows 资源管理器也认——但
+        # PyInstaller 嵌图标时是把各条目的**原始字节**写进 exe 的 RT_ICON
+        # 资源（PyInstaller/utils/win32/icon.py:CopyIcons_FromIco），而
+        # RT_ICON 里放 PNG 只有 Vista+ 的一部分接口认。经典图标 API
+        # （ExtractIconEx / .NET Icon / 资源管理器的大图标绘制）拿到的就是
+        # 一堆无法解析的 PNG 字节——用户看到的就是标题栏/资源管理器里
+        # 那个糊成一团的图标（实测 .NET 直接报 "must be a picture that can
+        # be used as an Icon"）。
+        # 强制 BMP 条目后，各尺寸都是标准 DIB，exe 的图标资源任何接口都读得动。
+        img.save(out_ico, format="ICO",
+                 sizes=[(16, 16), (32, 32), (48, 48), (64, 64),
+                        (128, 128), (256, 256)],
+                 bitmap_format="bmp")
         print(f"[win] PNG -> ICO: {out_ico}")
         return out_ico
     except Exception:  # noqa: BLE001

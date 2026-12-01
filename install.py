@@ -155,6 +155,16 @@ def main():
 
     _write_uninstall_bat(install_dir)
 
+    # 快捷方式的图标指向 **exe 自身**，不指向单独拷过来的 app.ico。
+    # 理由：exe 里已经嵌好了图标资源（RT_ICON，build.py 强制写成标准 DIB
+    # 条目——PNG 压缩条目会让 Windows 按 BITMAPINFOHEADER 解析出垃圾宽高，
+    # 任务栏/桌面显示成一条竖缝），所以 exe 自己就是可靠的图标来源。
+    # 而单独拷一份 app.ico 出来，只要哪次部署/更新漏拷（升级覆盖 exe、
+    # 用户清目录、手动部署只换 exe），快捷方式的 IconLocation 就指向一个
+    # 不存在的文件——资源管理器画不出图标，只剩一个空白底图加箭头。
+    # 指向 exe 则永远跟着 exe 走，不会缺。
+    shortcut_icon = exe_dst
+
     start_menu = os.path.join(
         os.environ.get("APPDATA", os.path.expanduser("~")),
         "Microsoft", "Windows", "Start Menu", "Programs",
@@ -162,7 +172,7 @@ def main():
     os.makedirs(start_menu, exist_ok=True)
     _make_shortcut(
         os.path.join(start_menu, f"{APP_NAME}.lnk"),
-        exe_dst, icon=ico_dst, working_dir=install_dir,
+        exe_dst, icon=shortcut_icon, working_dir=install_dir,
     )
 
     desktop = _desktop_dir()
@@ -174,7 +184,7 @@ def main():
         os.makedirs(desktop, exist_ok=True)
     _make_shortcut(
         os.path.join(desktop, f"{APP_NAME}.lnk"),
-        exe_dst, icon=ico_dst, working_dir=install_dir,
+        exe_dst, icon=shortcut_icon, working_dir=install_dir,
     )
 
     try:

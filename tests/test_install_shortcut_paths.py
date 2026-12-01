@@ -15,6 +15,7 @@
 3. 卸载批处理把真实桌面路径和遗留路径都写进去，且中文能正常编码。
 """
 import os
+import inspect
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,11 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import install  # noqa: E402
+
+try:
+    import win32com.client  # noqa: E402  读 .lnk 的 IconLocation
+except Exception:  # noqa: BLE001  没装 pywin32 就跳过相关断言
+    win32com = None
 
 # 整份用例都是 Windows 专属：读注册表、写 .lnk 快捷方式和卸载 .bat。
 # macOS 上 install.py 没有 winreg 分支，这些断言注定不成立，按平台跳过。
@@ -138,6 +144,44 @@ class UninstallBatTest(unittest.TestCase):
         with mock.patch.object(install, "_desktop_dir", return_value="C:\\Users\\x\\Desktop"):
             install._write_uninstall_bat(self.install_dir)
         self.assertIn('del "C:\\Users\\x\\Desktop\\MultiMonManager.lnk"', self._bat_text())
+
+
+@unittest.skipUnless(IS_WIN, "Windows 专属")
+class ShortcutIconTest(unittest.TestCase):
+    """快捷方式的 IconLocation 必须指向一个**存在**的文件。
+
+    回归背景：用户反馈「图标没显示」——桌面上的 MultiMonManager 快捷方式
+    只剩一个空白底图加箭头。原因是快捷方式的 IconLocation 指向
+    `<install_dir>\\app.ico`，而那次部署只换了 exe、没带上 app.ico，
+    图标文件不存在，资源管理器画不出东西。
+
+    现在指向 exe 自身：exe 里已经嵌好图标资源（RT_ICON，且 build.py 强制
+    用标准 DIB 条目），图标随 exe 走，不会因为漏拷文件而缺失。
+    """
+
+    def test_shortcut_icon_points_at_the_exe_not_a_separate_ico(self):
+        src = inspect.getsource(install.main)
+        self.assertIn("shortcut_icon = exe_dst", src,
+                      "快捷方式图标应指向 exe 自身")
+        self.assertIn("icon=shortcut_icon", src,
+                      "快捷方式应使用 shortcut_icon")
+
+    def test_installed_shortcut_icon_file_exists(self):
+        """已安装的桌面快捷方式：IconLocation 指向的文件必须真实存在。"""
+        if win32com is None:
+            self.skipTest("没装 pywin32，读不了 .lnk")
+        desktop = install._desktop_dir()
+        lnk = os.path.join(desktop, install.APP_NAME + ".lnk")
+        if not os.path.exists(lnk):
+            self.skipTest("桌面快捷方式尚未创建")
+        shell = win32com.client.Dispatch("WScript.Shell")
+        link = shell.CreateShortcut(lnk)
+        icon = (link.IconLocation or "").split(",")[0].strip('"')
+        self.assertTrue(icon, "快捷方式没有设置图标")
+        self.assertTrue(
+            os.path.exists(icon),
+            "快捷方式的 IconLocation 指向不存在的文件：%s"
+            "（图标会显示成空白底图加箭头）" % icon)
 
 
 if __name__ == "__main__":
