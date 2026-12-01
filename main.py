@@ -505,9 +505,10 @@ def _main_window_visible():
         import windows_mac as wm
         for w in wm.list_windows_front_to_back(min_size=200):
             name = w.get("name") or ""
-            # 主窗口标题带「michaelqiu 出品」；托盘面板只叫「多屏管理器」。
-            # 只按前缀会把托盘也算成主窗口，导致「窗口在屏=True」的误判。
-            if name.startswith("多屏管理器 ·") and w.get("w", 0) >= 600:
+            # 主窗口与托盘面板同名（都叫「多屏管理器」），靠宽度区分：
+            # 主窗口最小 810 宽，托盘面板只有 220。只按名字会把托盘也算成
+            # 主窗口，导致「窗口在屏=True」的误判。
+            if name == "多屏管理器" and w.get("w", 0) >= 600:
                 return True
     except Exception:  # noqa: BLE001
         pass
