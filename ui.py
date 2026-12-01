@@ -1202,6 +1202,11 @@ class App:
         self.quad_mon_cb.pack(side="left", padx=(4, 2))
         self.quad_mon_cb.bind("<<ComboboxSelected>>",
                               lambda e: self._update_quad_capacity())
+        # 用户手动选过屏就别再被「方向默认」覆盖回去
+        for _cb in (self.move_mon_cb, self.sbs_mon_cb, self.stack_mon_cb,
+                    self.quad_mon_cb):
+            _cb.bind("<<ComboboxSelected>>",
+                     lambda e, cb=_cb: self._mark_monitor_pinned(cb))
         self._tooltip(self.quad_mon_cb,
                       "四宫格排到哪块屏。「自动」按左上窗口当前所在屏。")
 
@@ -1532,24 +1537,117 @@ class App:
         """刷新并排/竖排所用的显示器下拉（含"自动"），尽量保留当前选择。"""
         labels = [AUTO_MON]
         self._monitor_map = {AUTO_MON: None}
+        # 每块屏的方向：竖排上中下适合竖屏，2×2 四宫格与并排左右适合横屏。
+        # 用户不用从（曾经被截断的）下拉里逐条认方向——没手动选过时，默认
+        # 就落在方向对应的那块屏上。
+        portrait = {}
         for i, m in enumerate(self.monitors):
-            label = (f"显示器{i + 1}"
-                     + ("（主屏）" if m.is_primary else "")
-                     + f" {self._monitor_display_name(m)}"
-                     + f" {m.width}x{m.height}")
+            label = self._monitor_picker_label(i, m)
+            portrait[label] = m.height > m.width
             labels.append(label)
             self._monitor_map[label] = i
-        for cb, var in ((self.move_mon_cb, self.move_mon_var),
-                        (self.sbs_mon_cb, self.sbs_mon_var),
-                        (self.stack_mon_cb, self.stack_mon_var),
-                        (self.quad_mon_cb, self.quad_mon_var)):
+        for cb, var, prefer_portrait in (
+                (self.move_mon_cb, self.move_mon_var, None),
+                (self.sbs_mon_cb, self.sbs_mon_var, False),
+                (self.stack_mon_cb, self.stack_mon_var, True),
+                (self.quad_mon_cb, self.quad_mon_var, False)):
             cb["values"] = labels
-            if var.get() not in self._monitor_map:
-                var.set(AUTO_MON)
+            self._apply_monitor_default(cb, var, labels, portrait,
+                                         prefer_portrait)
+            self._fit_monitor_combo(cb, labels)
         # 跨屏铺满的勾选框按 device_path 保留勾选（显示器增减后仍对得上）
         self._rebuild_spread_checks()
         # 屏变了，网格的虚拟桌面与容量都变了
         self._update_grid_capacity()
+
+    def _monitor_picker_label(self, index, m):
+        r"""显示器下拉里的条目文案。
+
+        Windows 上默认的设备名是 `\\.\DISPLAY2` 这种设备路径——对用户毫无意义，
+        却要吃掉十几个字符，把下拉框挤到截断（实测下拉 width=13 只有 91px，
+        连「自动（按窗口所在屏）」这 120px 都显示不全）。所以：
+
+        - 用户设过别名（F6）→ 显示别名，那是有意义的区分，值得占宽度；
+        - 没设别名 → 不显示设备名，靠编号 + 分辨率 + 竖/横 区分。
+
+        竖/横 是必须的：竖排上中下配竖屏、2×2 四宫格配横屏，光看分辨率
+        要心算，不如直接标出来。
+        """
+        name = (self.aliases.get(m.device_path) or "").strip()
+        orient = "竖" if m.height > m.width else "横"
+        return (f"显示器{index + 1}"
+                + ("（主屏）" if m.is_primary else "")
+                + (f" {name}" if name else "")
+                + f" {m.width}x{m.height} {orient}")
+
+    def _mark_monitor_pinned(self, cb):
+        """记住这个下拉是用户亲自选的：之后不再套用方向默认值。"""
+        if getattr(self, "_monitor_pinned", None) is None:
+            self._monitor_pinned = set()
+        self._monitor_pinned.add(str(cb))
+
+    def _apply_monitor_default(self, cb, var, labels, portrait, prefer_portrait):
+        """没手动选过屏时，默认落在方向对应的那块屏上。
+
+        prefer_portrait=None 表示这个操作与方向无关（移到指定屏），保持
+        「自动（按窗口所在屏）」。用户手动选过就别再改回去——用
+        _monitor_pinned 记住哪些下拉是用户亲自选的。
+        """
+        if getattr(self, "_monitor_pinned", None) is None:
+            self._monitor_pinned = set()
+        key = str(cb)
+        if key in self._monitor_pinned:
+            if var.get() in self._monitor_map:
+                return
+        if prefer_portrait is None:
+            if var.get() not in self._monitor_map:
+                var.set(AUTO_MON)
+            return
+        if var.get() in self._monitor_map and var.get() != AUTO_MON:
+            return          # 用户已经选定了具体某块屏，尊重它
+        for label in labels:
+            if label == AUTO_MON:
+                continue
+            if portrait.get(label) == prefer_portrait:
+                var.set(label)
+                return
+        # 没有方向匹配的屏（全是竖屏或全是横屏）：退回「自动」
+        if var.get() not in self._monitor_map:
+            var.set(AUTO_MON)
+
+    def _fit_monitor_combo(self, cb, labels):
+        """把下拉框宽度调到刚好显示最长的那一条（受所在行剩余空间限制）。
+
+        Tk 的 Combobox 下拉弹层宽度跟控件宽度走——控件窄，**弹出的列表也跟着
+        截断**，用户看到的每一项都缺字（这正是「截断看不清楚」的由来）。
+        所以这里按最长条目实算宽度；行里放不下就退让，但至少要能显示
+        「自动（按窗口所在屏）」。
+        """
+        try:
+            font = tkfont.nametofont("TkDefaultFont")
+            cw = font.measure("0") or 7
+            need = max([font.measure(t)
+                        for t in list(labels) + [AUTO_MON]] or [0]) + 12
+            row = cb.master
+            others = sum(k.winfo_reqwidth() for k in row.winfo_children()
+                         if k is not cb)
+            body_w = self.body.winfo_width()
+            if body_w <= 1:
+                body_w = self._canvas.winfo_width()
+            if body_w <= 1:
+                body_w = 780
+            avail = body_w - others - 10
+            want = int(need / cw)
+            limit = int(avail / cw)
+            if limit < 18:
+                limit = 18
+            if want > limit:
+                want = limit
+            if want < 18:
+                want = 18
+            cb.configure(width=want)
+        except Exception:  # noqa: BLE001  宽度算不出来就维持原值
+            pass
 
     def _rebuild_spread_checks(self):
         """重建跨屏铺满的屏勾选框，尽量保留原有勾选。
@@ -3021,8 +3119,22 @@ class App:
             pass
 
     def _monitor_label(self, mon):
-        """显示器的可读名（回退设备路径）。"""
-        return getattr(mon, "device_name", None) or mon.device_path
+        r"""显示器的可读名。
+
+        优先用户设的别名（F6）；没有别名时回退设备名，但要去掉 Windows 的
+        `\\.\DISPLAY2` 前缀——那个设备路径对用户毫无意义，却把下拉框撑到
+        截断（实测 `\\.\DISPLAY2` 要 12 个字符宽）。只留 `DISPLAY2` 既
+        唯一可辨，又不占多余宽度。
+        """
+        alias = (self.aliases.get(mon.device_path) or "").strip()
+        if alias:
+            return alias
+        name = getattr(mon, "device_name", None) or mon.device_path
+        name = str(name)
+        for prefix in ("\\\\.\\", "\\.\\"):
+            if name.startswith(prefix):
+                return name[len(prefix):]
+        return name
 
     def _scenario_names(self):
         """情景显示名列表。"""
