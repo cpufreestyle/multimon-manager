@@ -120,7 +120,8 @@ def _register_uninstall(install_dir, exe_path):
 
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MultiMonManager"
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
-        winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, f"MultiMonManager {VERSION}")
+        # 「程序和功能」里显示的名字跟 exe 的 ProductName 保持一致
+        winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, f"多屏管理器 {VERSION}")
         winreg.SetValueEx(k, "DisplayIcon", 0, winreg.REG_SZ, exe_path)
         winreg.SetValueEx(
             k, "UninstallString", 0, winreg.REG_SZ,

@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable(
         u'080404b0',
         [StringStruct(u'CompanyName', u'cpufreestyle'),
-         StringStruct(u'FileDescription', u'Multi-Monitor Manager \u591a\u5c4f\u7ba1\u7406\u5668'),
+         StringStruct(u'FileDescription', u'\u591a\u5c4f\u7ba1\u7406\u5668'),
          StringStruct(u'FileVersion', u'0.3.4'),
          StringStruct(u'InternalName', u'MultiMonManager'),
          StringStruct(u'LegalCopyright', u'Copyright \u00a9 2026'),
          StringStruct(u'OriginalFilename', u'MultiMonManager.exe'),
-         StringStruct(u'ProductName', u'Multi-Monitor Manager'),
+         StringStruct(u'ProductName', u'\u591a\u5c4f\u7ba1\u7406\u5668'),
          StringStruct(u'ProductVersion', u'0.3.4')])
     ]),
     VarFileInfo([VarStruct(u'Translation', [2052, 1200])])
