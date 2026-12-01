@@ -1,4 +1,4 @@
-"""MultiMonManager 安装器（纯 Python，自解压 exe）。
+r"""MultiMonManager 安装器（纯 Python，自解压 exe）。
 
 运行时从 PyInstaller 单文件包（sys._MEIPASS）或当前目录提取：
 - MultiMonManager.exe
@@ -132,6 +132,41 @@ def _register_uninstall(install_dir, exe_path):
         winreg.SetValueEx(k, "NoRepair", 0, winreg.REG_DWORD, 1)
 
 
+def _refresh_shell_icons(*paths):
+    """装完通知 Explorer 刷新图标缓存。
+
+    直接覆盖 exe 时，shell 缓存里那条旧图标的**路径没变、只有 mtime 变了**，
+    资源管理器/任务栏可能继续画旧图标（历史上画成过一条竖缝）。这里发一次
+    SHChangeNotify 让它重读，再让 ie4uinit 立刻重画一遍。
+    """
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        # 注意：shell32 只导出无后缀的 SHChangeNotify（它是 Unicode-only 的
+        # API），没有 SHChangeNotifyW / SHChangeNotifyA。
+        shell32.SHChangeNotify.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                           ctypes.c_void_p, ctypes.c_void_p]
+        shell32.SHChangeNotify.restype = None
+        SHCNE_UPDATEITEM = 0x00002000
+        SHCNE_ASSOCCHANGED = 0x08000000
+        SHCNF_PATHW = 0x0005
+        SHCNF_IDLIST = 0x0000
+        for p in paths:
+            if p and os.path.exists(p):
+                shell32.SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW,
+                                       ctypes.c_wchar_p(p), None)
+        shell32.SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None)
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] 刷新图标缓存失败: {e}")
+    # ie4uinit -show 让 Explorer 立刻重画图标（系统自带，最稳）
+    try:
+        subprocess.run(["ie4uinit.exe", "-show"], check=False, timeout=15)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     print(f"MultiMonManager v{VERSION} 安装程序")
     install_dir = _install_dir()
@@ -191,6 +226,9 @@ def main():
         _register_uninstall(install_dir, exe_dst)
     except Exception as e:  # noqa: BLE001
         print(f"[warn] 注册卸载信息失败: {e}")
+
+    # 换过 exe / 快捷方式后让 shell 重新读图标，否则任务栏可能还画着旧图
+    _refresh_shell_icons(exe_dst, ico_dst)
 
     print("安装完成。可在开始菜单或桌面启动。")
     input("按回车退出...")

@@ -694,6 +694,73 @@ def _activate_frontmost(root, delay_ms=400):
     root.after(delay_ms, _do)
 
 
+def _toplevel_hwnd(root):
+    """取 Tk 顶层窗口的 HWND（整数）；取不到返回 0。
+
+    Windows 上 Tk 的 toplevel 是外层的 TkTopLevel 包装窗口，
+    `wm frame` 给的就是它；拿不到时退用 winfo_id 的父窗口。
+    """
+    try:
+        frame = root.wm_frame()
+        if frame:
+            return int(frame, 16)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import ctypes
+        hwnd = root.winfo_id()
+        return ctypes.windll.user32.GetParent(hwnd) or hwnd
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _apply_window_icon(root, icon_path):
+    """给窗口设置图标，并**确认真的生效**。
+
+    Tk 的 `wm iconbitmap` 在 .ico 解析不了时既不抛异常也不设置——顶层窗口
+    就静默退回解释器的羽毛图标，日志里一行都没有。所以这里设置完用
+    WM_GETICON 验一遍，没生效就用 Win32 的 LoadImage + WM_SETICON 补上
+    （任务栏按钮认的就是 WM_SETICON 这条消息）。
+    """
+    log = logging.getLogger(__name__)
+    if not icon_path:
+        return
+    try:
+        root.iconbitmap(icon_path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("窗口图标设置失败: %s", e)
+        return
+    if not sys.platform.startswith("win"):
+        return
+    hwnd = _toplevel_hwnd(root)
+    if not hwnd:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                        ctypes.c_size_t, ctypes.c_size_t]
+        user32.SendMessageW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                      ctypes.c_uint, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_uint]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        WM_GETICON, WM_SETICON = 0x007F, 0x0080
+        ICON_BIG, ICON_SMALL = 1, 0
+        LR_LOADFROMFILE = 0x00000010
+        if not user32.SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0):
+            # Tk 没设上（或只设了 class 图标）——自己再设一遍
+            for icon_id, size in ((ICON_BIG, 32), (ICON_SMALL, 16)):
+                hico = user32.LoadImageW(None, ctypes.c_wchar_p(icon_path),
+                                         1, size, size, LR_LOADFROMFILE)
+                if hico:
+                    user32.SendMessageW(hwnd, WM_SETICON, icon_id, hico)
+        big = user32.SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0)
+        log.info("窗口图标: %s (HWND=%s, 已生效=%s)", icon_path, hwnd, bool(big))
+    except Exception as e:  # noqa: BLE001
+        log.warning("窗口图标校验失败: %s", e)
+
+
 def main():
     # 独立打包（PyInstaller 冻结）后，托盘面板以「同一可执行文件」启动，用环境变量
     # MMM_TRAY=1 区分（比命令行参数可靠，避免 bootloader 吞参导致无限派生）。
@@ -795,40 +862,25 @@ def main():
     #   历史版本这里套了一层 `not frozen` 判断，导致 exe 里整段被跳过，用户看到
     #   的就是「软件图标没显示」。
     frozen = getattr(sys, "frozen", False)
-    icon_path = resources.asset_path("app.ico")
-    if icon_path:
+    # icon_path 一定要拿到——拿不到时 Tk 顶层窗口会静默退回解释器的羽毛图标，
+    # 用户看到的就是「软件图标没显示」，而日志里一行都没有。resolve_app_ico
+    # 保证有源：随包的 app.ico → app.png 现转 → 内置纯 Python 生成。
+    icon_path = resources.resolve_app_ico()
+    if icon_path and sys.platform.startswith("win"):
         # macOS 上 iconbitmap 会导致 tkinter 窗口黑屏，仅 Windows 使用
-        if sys.platform.startswith("win"):
-            try:
-                root.iconbitmap(icon_path)
-            except Exception as e:  # noqa: BLE001
-                logging.getLogger(__name__).warning("窗口图标设置失败: %s", e)
+        _apply_window_icon(root, icon_path)
+    if icon_path and sys.platform == "darwin" and not frozen:
         # macOS：Tk 默认沿用 Python 解释器图标，替换成程序自己的图标（Dock 显示）
-        if sys.platform == "darwin" and not frozen:
-            try:
-                png = resources.ensure_transparent_icon(
-                    resources.asset_path("app.png") or "app.png")
-                if png:
-                    import dock_icon_mac
-                    ok = dock_icon_mac.set_dock_icon(png)
-                    logging.getLogger(__name__).info(
-                        "Dock 图标%s: %s", "已设置" if ok else "设置失败", png)
-            except Exception as e:  # noqa: BLE001
-                logging.getLogger(__name__).warning("设置 Dock 图标失败: %s", e)
-    else:
-        # 源码运行且图标缺失时才生成兜底图标；打包后必须由构建脚本带进来，
-        # 不在 _MEIPASS 里凭空写文件（那是每次启动都会清掉的临时目录）。
-        if not frozen:
-            here = os.path.dirname(os.path.abspath(__file__))
-            icon_path = resources.create_ico(os.path.join(here, "app.ico"))
-            if icon_path and sys.platform.startswith("win"):
-                try:
-                    root.iconbitmap(icon_path)
-                except Exception:  # noqa: BLE001
-                    pass
-        else:
-            logging.getLogger(__name__).warning(
-                "打包后找不到 app.ico，窗口/托盘图标将缺失（构建时需 --add-data）")
+        try:
+            png = resources.ensure_transparent_icon(
+                resources.asset_path("app.png") or "app.png")
+            if png:
+                import dock_icon_mac
+                ok = dock_icon_mac.set_dock_icon(png)
+                logging.getLogger(__name__).info(
+                    "Dock 图标%s: %s", "已设置" if ok else "设置失败", png)
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).warning("设置 Dock 图标失败: %s", e)
     logging.getLogger(__name__).info("图标处理完成，开始构建界面…")
 
     # 界面构造期的异常必须落到日志：日志配置在 import backend 之前，
@@ -857,6 +909,15 @@ def main():
     else:
         # 启动即显示主界面（否则后台启动的窗口会被压在其它窗口后面）
         _activate_frontmost(root)
+
+    # 窗口显示之后**再设一次**图标：任务栏按钮是在窗口首次显示的那一刻
+    # 创建的，若那时图标还没设上，任务栏就把 Tcl/Tk 的羽毛图标缓存了下来
+    # （覆盖 exe 重新启动时尤其容易撞上）。WM_SETICON 会让 shell 重画按钮。
+    if icon_path and sys.platform.startswith("win"):
+        try:
+            root.after(400, lambda: _apply_window_icon(root, icon_path))
+        except Exception:  # noqa: BLE001
+            pass
 
     # macOS 首次运行需辅助功能授权；未授权时主动引导授权。
     # 注意：系统授权框（AXIsProcessTrustedWithOptions(prompt)）在很多场景下不会弹

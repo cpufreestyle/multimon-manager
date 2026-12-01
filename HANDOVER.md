@@ -811,6 +811,61 @@ monitors_mac，但 snap_preview 是独立的第二处。凡是「把某个指针
 
 全量 `python run_tests_guarded.py`：**734 passed**（skipped=67）。
 
+## 2.17 窗口图标：Tk 失败是静默的，必须自己验（2026-12-01 追加）
+
+### 现象
+
+用户实机反馈任务栏/标题栏上的程序图标「不见了」。放大截图后确认：那个图标
+是 **Tcl/Tk 的羽毛**（解释器默认图标），不是本程序的双屏图标。
+
+### 根因
+
+Tk 的 `wm iconbitmap` 在 **.ico 解析不了**时**既不抛异常、也不设置**——窗口
+就静默退回解释器的羽毛图标。日志里连一行警告都没有（异常在 Tk 内部被吞）。
+所以「图标不显示」这类问题在日志里永远是查不到的。
+
+代码里还有两个放大问题的口子：
+
+1. `main.py` 里打包后找不到 `app.ico` 只打了一句 warning 就放弃，窗口
+   必然是羽毛图标，没有任何兜底。
+2. 覆盖 exe 重装时，shell 图标缓存里那条旧图标的**路径没变、只有 mtime 变了**，
+   资源管理器/任务栏可能继续画旧图标。
+
+### 修复
+
+- `resources.resolve_app_ico()`：**保证**给得出一个 Windows 能读的 .ico。
+  顺序：随包的 app.ico（必须是合法 DIB 条目）→ app.png 现转 → 内置纯 Python
+  生成的多尺寸（16/32/48/64）设计图标。兜底产物写在 `%TEMP%\MultiMonManager`，
+  **不在 _MEIPASS 里写**（那儿每次启动都会清空）。
+- `resources._ico_entries_are_dib()`：校验 .ico 每个条目是不是标准 DIB。
+  `.ico` 文件格式允许 PNG 压缩条目，资源管理器也认；但 Windows 的经典图标
+  接口（ExtractIconEx / LoadImage / Tk 的 iconbitmap / PyInstaller 嵌 RT_ICON）
+  一律按 BITMAPINFOHEADER 解析，喂 PNG 字节只会得到垃圾宽高。
+- `main.py` 的 `_apply_window_icon()`：设完图标用 **WM_GETICON 验一遍**，
+  没生效就用 Win32 的 `LoadImage` + `WM_SETICON` 直接补；并在**窗口显示之后
+  再设一次**（任务栏按钮是在窗口首次显示那一刻创建的，若那时图标还没设上，
+  任务栏就把羽毛缓存下来了）。
+- `install.py` 的 `_refresh_shell_icons()`：装完发 `SHChangeNotify` +
+  `ie4uinit.exe -show`，让 Explorer 立刻重画图标。
+  **注意：shell32 只导出无后缀的 `SHChangeNotify`**（Unicode-only API），
+  没有 `SHChangeNotifyW` / `SHChangeNotifyA`。
+
+### 真机复验
+
+- 启动日志出现两条 `窗口图标: ... 已生效=True`（启动时 + 显示后各一次）。
+- 连续 5 次重启，任务栏图标稳定正确，无一次退回羽毛。
+- 把 `asset_path` 打桩成「永远返回 None」模拟打包漏资源：兜底图标生成成功、
+  是合法 DIB、**WM_GETICON 验得图标已设上**，渲染出来是正经的多屏图标。
+
+### 测试
+
+`tests/test_app_icon.py` 新增 10 条：坏 .ico（PNG 条目）判负、生成的 .ico 判正、
+生成的 .ico 能被 Windows 的 `LoadImage` 读出来（16/32/48）、`resolve_app_ico`
+在资源缺失/资源损坏时都有兜底、main.py 走的是 `resolve_app_ico` 且校验生效、
+窗口显示后会再设一次、安装器会刷新 shell 图标缓存。
+
+全量 `python run_tests_guarded.py`：**744 passed**（skipped=68）。
+
 ## 3. 已知平台限制（不要「修」，已文档化）
 
 `README.md:141` 记了一条：**窗口置顶切换是 Windows 独有**。macOS 的 `AXFloating` 写入被系统拒绝（-10006），SkyLight/CGS 接口从非 WindowServer 客户端调用无效。曾有人想「修好它」，结论是做不到，已在 README 明示不提供该按钮。

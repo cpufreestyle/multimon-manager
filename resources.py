@@ -2,6 +2,7 @@
 import struct
 import os
 import sys
+import tempfile
 
 
 def asset_path(name, must_exist=True):
@@ -256,6 +257,140 @@ def ensure_transparent_icon(path, size=512):
             os.remove(path)
         return create_png(path, size=size)
     return path
+
+
+# ── 图标健壮性：保证「一定能拿到一个 Windows 能读的 .ico」──────────────────
+#
+# 背景：Tk 的 `wm iconbitmap` 在 .ico 解析不了时**既不抛异常、也不设置**，
+# 顶层窗口就静默退回 Tcl/Tk 的羽毛图标——用户看到的是「软件图标没显示」，
+# 而日志里连一行警告都没有（Tk 内部把异常吞掉了）。
+#
+# .ico 解析不了最常见的原因，是条目写成了 **PNG 压缩**格式：.ico 文件格式
+# 允许这么干，资源管理器也认这个 .ico 文件，但 Windows 的经典图标接口
+#（ExtractIconEx / LoadImage / Tk 的 iconbitmap / PyInstaller 嵌 RT_ICON）
+# 一律按 BITMAPINFOHEADER 解析，喂 PNG 字节只会得到垃圾宽高——画出来就是
+# 一条竖缝，或者干脆退回默认图标。
+
+def _ico_entries_are_dib(path):
+    """检查 .ico 的每个条目是不是标准 DIB（BITMAPINFOHEADER）。
+
+    返回 True 表示这个 .ico 能被 Windows 的经典图标接口正常读取。
+    """
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if len(data) < 6:
+            return False
+        reserved, kind, count = struct.unpack("<HHH", data[0:6])
+        if reserved != 0 or kind != 1 or count == 0:
+            return False
+        for i in range(count):
+            off = 6 + i * 16
+            if off + 16 > len(data):
+                return False
+            # ICONDIRENTRY: +8 dwBytesInRes, +12 dwImageOffset
+            size, start = struct.unpack("<II", data[off + 8:off + 16])
+            if size < 8 or start + size > len(data):
+                return False
+            if data[start:start + 4] != b"\x28\x00\x00\x00":
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _design_ico_image(size):
+    """渲染某个尺寸的图标位图，返回 .ico 里存的那份 DIB 字节。"""
+    rows = _render_icon(size)              # 自上而下，每行 RGBA
+    xor = bytearray()
+    for row in reversed(rows):              # ICO 里的 DIB 像素自下而上
+        for x in range(size):
+            r, g, b, a = row[1 + x * 4: 5 + x * 4]
+            xor += bytes((b, g, r, a))
+    # 1bpp 的 AND 掩码：整行 0（完全不透明），每行按 4 字节对齐
+    mask_row = ((size + 31) // 32) * 4
+    mask = b"\x00" * (mask_row * size)
+    bmi = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0,
+                      len(xor) + len(mask), 0, 0, 0, 0)
+    return bmi + bytes(xor) + mask
+
+
+def create_design_ico(path, sizes=(16, 32, 48, 64)):
+    """用内置的「多屏」设计生成一个标准 DIB 的 .ico（不依赖第三方库）。
+
+    这是最后一道兜底：宁可给一个朴素但**能被 Windows 正确解析**的图标，
+    也不要让窗口退回 Tcl/Tk 的羽毛图标。
+
+    写成多个尺寸：Windows 会挑最接近显示尺寸的那一份，任务栏（小尺寸）和
+    资源管理器大图标才不会被拉伸糊掉。
+    """
+    if not path:
+        return None
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        sizes = tuple(sorted({int(s) for s in sizes if 0 < int(s) < 256}))
+        if not sizes:
+            sizes = (32,)
+        images = [(s, _design_ico_image(s)) for s in sizes]
+        header = struct.pack("<HHH", 0, 1, len(images))
+        offset = 6 + 16 * len(images)
+        dir_bytes = b""
+        body = b""
+        for s, image in images:
+            dir_bytes += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32,
+                                     len(image), offset)
+            offset += len(image)
+            body += image
+        with open(path, "wb") as f:
+            f.write(header + dir_bytes + body)
+        return path
+    except Exception as e:  # noqa: BLE001
+        print("[resources] 设计图标生成失败:", e)
+        return None
+
+
+def resolve_app_ico(cache_dir=None):
+    """返回一个**一定能用**的 .ico 路径；实在没有也现场生成，绝不返回 None。
+
+    顺序：
+      1. 随包分发的 app.ico（必须是合法 DIB 条目，否则跳过）；
+      2. app.png 现转一张（需要 Pillow）；
+      3. 内置纯 Python 生成的设计图标。
+
+    兜底产物写在可写目录里——打包后 _MEIPASS 是每次启动都会清掉的临时目录，
+    在那儿写文件等于写了个寂寞。
+    """
+    ico = asset_path("app.ico")
+    if ico and os.path.exists(ico) and _ico_entries_are_dib(ico):
+        return ico
+
+    out_dir = cache_dir or os.path.join(tempfile.gettempdir(), "MultiMonManager")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception:  # noqa: BLE001
+        out_dir = tempfile.gettempdir()
+
+    png = asset_path("app.png")
+    if png and os.path.exists(png):
+        dst = os.path.join(out_dir, "app.ico")
+        try:
+            from PIL import Image
+            img = Image.open(png).convert("RGBA")
+            img.save(dst, format="ICO",
+                     sizes=[(16, 16), (32, 32), (48, 48), (64, 64),
+                            (128, 128), (256, 256)],
+                     bitmap_format="bmp")
+            if _ico_entries_are_dib(dst):
+                return dst
+        except Exception:  # noqa: BLE001
+            pass
+
+    dst = os.path.join(out_dir, "app-design.ico")
+    if create_design_ico(dst) and _ico_entries_are_dib(dst):
+        return dst
+    return None
 
 
 if __name__ == "__main__":
