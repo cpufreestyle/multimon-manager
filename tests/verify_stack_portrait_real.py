@@ -6,8 +6,15 @@
 竖屏是自动识别的（height > width），不再写死「小米屏」——换屏后照样能跑；
 没有竖屏时 SKIP 而不是 FAIL。
 """
-import sys, time
-sys.path.insert(0, "/Users/a1-6/AI Shared/repo/multimon-manager")
+import os
+import sys
+import time
+
+# 按脚本自身位置定位仓库根目录：原来写死了 macOS 的旧路径，在 Windows
+# 上直接 ModuleNotFoundError（连脚本都进不去，更别说验证）。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 import backend as b
 import windows_mac as wm

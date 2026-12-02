@@ -957,6 +957,12 @@ macOS 上靠**窗口标题**认出主窗口（判断「窗口在屏」）：主�
 python3 tests/verify_stack_portrait_real.py
 python3 tests/verify_portrait_zones_real.py
 ```
+
+注意：这两个脚本的窗口几何走的是 macOS 的 `windows_mac.py`
+（`parse_hwnd` 收的是 `"App::标题::序号"` 字符串），在 Windows 上会直接
+`AttributeError: 'int' object has no attribute 'partition'`——它们是 macOS
+专属验证，换屏后要在 Mac 上跑。仓库路径已改成按 `__file__` 定位，不再写死
+macOS 的旧绝对路径。
 3. **真人鼠标点击仍未闭环**：`btn.invoke()` 验过绑定，托盘命令通道验过
    出货路径，「用户亲手点按钮」这一环仍待真人确认（AppleScript 点
    `ttk::button` 报 -1728；CGEventPost 可点原生窗口但点不到 Tk 按钮）。
@@ -969,8 +975,11 @@ python3 tests/verify_portrait_zones_real.py
    窗口宽度下逐个查映射。
 6. **不要给 `on_close` 加回模态对话框**：`messagebox.*` 会阻塞 Tk 事件循环，
    直接复现「程序打不开」。`tests/test_close_does_not_block.py` 守着这条。
-7. **主窗口判定不能用 `name.startswith("多屏管理器")`**：托盘面板同名，
-   会误判成「窗口已在屏上」，于是永远不会接管。用 `·` 后缀 + 宽度 ≥600。
+7. **主窗口判定不能用标题前缀**：托盘面板与主窗口同名（都叫「多屏管理器」），
+   会误判成「窗口已在屏上」，于是永远不会接管。现在按**宽度**区分：
+   `name == "多屏管理器" and w.get("w", 0) >= 600`（主窗口最小 810 宽，
+   托盘面板只有 220）。旧文档里写的「`·` 后缀 + 宽度 ≥600」已随标题收短
+   作废——窗口标题在 f20392c 里改了，那段判断必须同步改。
 8. **接管逻辑不要用 `pkill -f`**：实测会连命令行里提到该字符串的调用方
    shell 一起杀掉（exit 137）。用 `main._our_process_pids()` 的 cwd 判定，
    并排除自身与父进程。

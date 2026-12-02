@@ -6,8 +6,15 @@
 竖屏自动识别（height > width），测试窗口也自动挑一个并记录原几何后还原，
 不再写死「小米屏」和某个固定 App 的窗口标题。
 """
-import sys, time
-sys.path.insert(0, "/Users/a1-6/AI Shared/repo/multimon-manager")
+import os
+import sys
+import time
+
+# 按脚本自身位置定位仓库根目录：原来写死了 macOS 的旧路径，在 Windows
+# 上直接 ModuleNotFoundError（连脚本都进不去，更别说验证）。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 import backend as b
 import windows_mac as wm
